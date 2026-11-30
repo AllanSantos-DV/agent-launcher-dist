@@ -34,7 +34,7 @@ STATE_RELOAD_SECONDS = 30  # o vigia relê o estado ao ser avisado da mudança e
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOZORDER = 0x0001, 0x0002, 0x0010, 0x0004
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SW_SHOWMINNOACTIVE = 7
-SW_SHOWNORMAL, SW_SHOWMINIMIZED = 1, 2
+SW_SHOWNORMAL, SW_SHOWMINIMIZED, SW_RESTORE = 1, 2, 9
 TERMINAL_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 MIN_WIDTH, MIN_HEIGHT = 300, 150  # menor que isso (ou fora de todo monitor) o retângulo normal não serve para restaurar
 GWL_EXSTYLE, WS_EX_TOPMOST = -20, 0x0008
@@ -271,6 +271,14 @@ def minimize(hwnd: int) -> None:
     """Minimiza sem ativar (a janela fica na barra de tarefas). Pelo placement e com o retângulo normal conferido: um
     ShowWindow repetido enquanto o Windows Terminal se restaura gravava o retângulo de minimizada como o normal."""
     set_placement(hwnd, SW_SHOWMINNOACTIVE, _sane_normal_rect(get_placement(hwnd)))
+
+
+def restore_to_front(hwnd: int) -> bool:
+    """Tira hwnd da minimização (pelo placement e com o retângulo normal conferido, como `minimize`; maximizada volta
+    maximizada) e o põe na frente. Devolve se ficou na frente."""
+    if is_minimized(hwnd):
+        set_placement(hwnd, SW_RESTORE, _sane_normal_rect(get_placement(hwnd)))
+    return bring_back(hwnd)
 
 
 def place_behind(hwnd: int, other: int) -> None:

@@ -38,7 +38,9 @@ npx @allansantos-dev/agent-launcher@latest install
 
 O instalador copia o app para `%LOCALAPPDATA%\Programs\AgentLauncher`, cria o ambiente com PySide6, instala o Windows
 Terminal se faltar e coloca o atalho **Agent Launcher** no Menu Iniciar e na Área de Trabalho. O atalho abre a interface
-direto, sem janela de console. Nenhuma ferramenta é instalada sem pedido: quem quiser os CLIs já na instalação usa
+direto, sem janela de console. Com o launcher já aberto, clicar no atalho de novo (ou abrir um `.alprofile`) traz a janela
+existente para a frente, restaurando-a se estiver minimizada, e não abre outro launcher; se a janela aberta não responder em
+15 s, aparece um aviso. Os comandos do modo texto (`launcher.py session open` etc.) não passam por essa regra. Nenhuma ferramenta é instalada sem pedido: quem quiser os CLIs já na instalação usa
 `--with-clis` (Claude Code e Codex) ou `--with-clis claude,codex,copilot`. Outras opções: `--no-terminal`,
 `--terminal-zip CAMINHO`, `--no-shortcuts`. Quem já usa o launcher não perde nada: as ferramentas instaladas continuam
 lá e aparecem prontas.

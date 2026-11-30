@@ -4,12 +4,13 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QFileSystemWatcher, QSize, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QFileSystemWatcher, QObject, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame,
@@ -31,7 +32,7 @@ from agent_launcher.domain.store import Store
 from agent_launcher.harnesses import cli_update
 from agent_launcher.harnesses import installers as clis
 from agent_launcher.harnesses import registry, vscode
-from agent_launcher.platform import keys, terminal
+from agent_launcher.platform import focus, keys, terminal
 from agent_launcher.session import reopen
 from agent_launcher.session.conversations import conversations_for, has_conversation_for
 from agent_launcher.session.preview import (REMINDER, new_session_command, plan_report, plan_text, planned,
@@ -156,16 +157,13 @@ def button(text: str, symbol: str = "", role: str = "", parent=None) -> QPushBut
     return widget
 
 
-class ProjectDialog(QDialog):
+class ProjectDialog(placement.GrowingDialog):
     """Edita nome e pasta de um projeto cadastrado (a pasta em si nunca é movida ou alterada)."""
 
     def __init__(self, project: dict, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, QSize(560, 0))
         self.setWindowTitle("Editar projeto")
-        self.setMinimumWidth(560)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
-        layout.setSpacing(12)
+        layout = self.body_layout
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.name = QLineEdit(project["name"])
@@ -191,7 +189,7 @@ class ProjectDialog(QDialog):
         save.setDefault(True)
         save.clicked.connect(self.accept)
         actions.addWidget(save)
-        layout.addLayout(actions)
+        self.footer_layout.addLayout(actions)
 
     def choose_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Escolha a pasta do projeto", self.path.text())
@@ -199,16 +197,13 @@ class ProjectDialog(QDialog):
             self.path.setText(str(Path(folder)))
 
 
-class ThemeDialog(QDialog):
+class ThemeDialog(placement.GrowingDialog):
     """Tema e cor de destaque da interface; quem abre grava a escolha ao aceitar."""
 
     def __init__(self, theme: str, accent: str, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, QSize(460, 0))
         self.setWindowTitle("Tema da interface")
-        self.setMinimumWidth(460)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
-        layout.setSpacing(12)
+        layout = self.body_layout
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.theme = self.picker("Tema", THEME_NAMES, theme)
@@ -227,7 +222,7 @@ class ThemeDialog(QDialog):
         save.setDefault(True)
         save.clicked.connect(self.accept)
         actions.addWidget(save)
-        layout.addLayout(actions)
+        self.footer_layout.addLayout(actions)
 
     @staticmethod
     def picker(name: str, options: dict, chosen: str) -> ReadableCombo:
@@ -951,15 +946,53 @@ class CleanupTask(BackgroundTask):
 
 
 class UsageTask(BackgroundTask):
-    """Uso do mês do perfil (domain/usage.py) fora da thread da interface: pode ler muitos arquivos de conversa."""
+    """Uso do mês do perfil (domain/usage.py) em outro processo (`endpoint.py usage`): ler as conversas é trabalho de
+    segundos em Python e, na mesma thread do processo, disputaria o GIL com a interface."""
 
     def __init__(self, home: Path, month: str | None = None, everyone: bool = False):
         super().__init__()
         self.home, self.month, self.everyone = home, month, everyone
 
+    def command(self) -> list[str]:
+        pythonw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+        executable = pythonw if pythonw.is_file() else Path(sys.executable)
+        return [str(executable), str(ROOT / "endpoint.py"), "usage", "--home", str(self.home),
+                *(["--month", self.month] if self.month else []), *(["--all"] if self.everyone else [])]
+
     def outcome(self):
-        report = usage.usage_report_all if self.everyone else usage.usage_report
-        return report(self.home, self.month), ""
+        done = subprocess.run(self.command(), capture_output=True, timeout=USAGE_PROCESS_TIMEOUT_S,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if done.returncode != 0:
+            detail = done.stderr.decode("utf-8", "replace").strip()
+            raise LauncherError(detail or f"o cálculo do uso terminou com o código {done.returncode}")
+        return json.loads(done.stdout.decode("utf-8")), ""
+
+
+class ToolsTask(BackgroundTask):
+    """Procura de novo cada ferramenta (o PATH inteiro e a conferência do executável) fora da thread da interface.
+    `key` é o PATH de quando a busca começou: o resultado só vale para ele."""
+
+    def __init__(self, names: list[str], key: tuple):
+        super().__init__()
+        self.names, self.key = names, key
+
+    def outcome(self):
+        return {name: clis.locate(name) for name in self.names}, ""
+
+
+class SessionStartTask(BackgroundTask):
+    """`start_session` fora da thread da interface: monta o plano (catálogo, conversa) e espera o sistema abrir a janela.
+    Guarda o que a tela pediu, que é o que ela precisa para concluir mesmo que a seleção mude no meio."""
+
+    def __init__(self, store, project: dict, cli: str, model: str, resume: bool, options: dict, title: str,
+                 connection_id: str, bypass: bool, worktree, fork: bool):
+        super().__init__()
+        self.store, self.project, self.cli, self.model, self.resume = store, project, cli, model, resume
+        self.options, self.title, self.connection_id = options, title, connection_id
+        self.bypass, self.worktree, self.fork = bypass, worktree, fork
+
+    def outcome(self):
+        return start_session(self.store, self.project, self.cli, self.model, self.resume, **self.options), ""
 
 
 class PeriodTask(BackgroundTask):
@@ -1567,6 +1600,8 @@ class UsageDialog(QDialog):
 PROJECT_TEXT = Qt.ItemDataRole.UserRole + 1  # texto e dica do projeto sem a marca de sessão aberta
 PROJECT_PINNED = Qt.ItemDataRole.UserRole + 2
 SESSION_POLL_MS = 1500
+USAGE_PROCESS_TIMEOUT_S = 120
+TOOLS_RECHECK_MIN_S = 30
 TRAY_NOTICE_MS = 10_000 # o Windows mostra o balão por tempo próprio; o ícone fica este tempo para o balão não sumir com ele
 GENERAL_ERROR = "geral"  # origem do erro avulso de uma ação; os erros persistentes têm origem própria
 MODEL_TEST = "teste-modelo"  # origem do rodapé e do erro do teste de modelo com uma chamada real
@@ -1706,6 +1741,9 @@ class LauncherWindow(QMainWindow):
         self.cli_checking = False
         self.cli_updating = None
         self.limit_checking = False
+        self.tools_checking = False
+        self.tools_checked = 0.0
+        self.starting_session = False
         self.source_limit_checking = False
         self.source_limit_task = None
         self.model_testing = False
@@ -2679,13 +2717,41 @@ class LauncherWindow(QMainWindow):
             return ""
         return lines[-1].split(" ", 2)[-1] if lines else ""
 
+    def bring_to_front(self, request: dict | None = None) -> bool:
+        """Restaura a janela se estiver minimizada e a põe na frente (a segunda instância pede isso). Um `--import`
+        repassado por ela é aberto aqui. Devolve se a janela ficou na frente."""
+        in_front = focus.restore_to_front(int(self.winId()))
+        package = (request or {}).get("import")
+        if package:
+            QTimer.singleShot(0, lambda: self.import_profile(package))
+        return in_front
+
     @Slot(Qt.ApplicationState)
     def recheck_tools(self, state):
-        """Ao voltar para o launcher, ferramenta instalada ou removida por fora aparece no cartão."""
-        if state == Qt.ApplicationState.ApplicationActive:
-            forget_installed()
-            self.refresh_card_states()
-            self.update_actions()
+        """Ao voltar para o launcher, ferramenta instalada ou removida por fora aparece no cartão. A busca roda em segundo
+        plano, sem apagar o cache (a tela segue com o que já sabe até a resposta chegar), uma por vez e, depois de uma,
+        só passados TOOLS_RECHECK_MIN_S."""
+        if state != Qt.ApplicationState.ApplicationActive or self.tools_checking:
+            return
+        if time.monotonic() - self.tools_checked < TOOLS_RECHECK_MIN_S:
+            return
+        self.tools_checking = True
+        task = ToolsTask(list(self.cli_buttons), (os.environ.get("PATH", ""), clis.locate))
+        run_task(task, lambda result, _unused="": self.finish_tools_check(result, "", task))
+
+    def finish_tools_check(self, result, _unused="", task=None):
+        """Guarda os caminhos achados (se o PATH segue o mesmo) e refaz os cartões; falha vira aviso, não derruba."""
+        self.tools_checking = False
+        self.tools_checked = time.monotonic()
+        if isinstance(result, Exception):
+            self.show_warning(f"Não foi possível conferir as ferramentas instaladas: {result}", origin="ferramentas")
+            return
+        self.clear_error("ferramentas")
+        if task is not None and task.key == (os.environ.get("PATH", ""), clis.locate):
+            for name, found in result.items():
+                _located[name] = (task.key, found)
+        self.refresh_card_states()
+        self.update_actions()
 
     def choose_card(self, cli):
         """Cartão de ferramenta pronta seleciona; o de ferramenta que falta (e que o launcher instala) instala."""
@@ -2900,7 +2966,7 @@ class LauncherWindow(QMainWindow):
         self.install_cli_button.setText(f"Instalando {registry.get(self.installing_cli).LABEL}…" if self.installing_cli
                                         else f"Instalar {harness.LABEL}")
         enabled = bool(self.project and self.gateway and self.selected_model and self.online and not self.refreshing
-                       and not missing)
+                       and not missing and not self.starting_session)
         self.launch_button.setEnabled(enabled)
         self.plan_button.setEnabled(enabled)
         self.launch_button.setText("&Nova sessão" if harness.KIND == "terminal" else f"Abrir no {harness.LABEL}")
@@ -3134,7 +3200,8 @@ class LauncherWindow(QMainWindow):
         self.populate_models()
 
     def launch_session(self, resume=False, conversation=None, worktree=None, fork=False):
-        if not self.project or not self.gateway or not self.selected_model or not self.online or self.refreshing:
+        if (not self.project or not self.gateway or not self.selected_model or not self.online or self.refreshing
+                or self.starting_session):
             return
         self.clear_transient()
         if resume:
@@ -3150,38 +3217,51 @@ class LauncherWindow(QMainWindow):
             self.open_outside_terminal(harness)
             return
         bypass_permissions = self.bypass_checkbox.isChecked()
-        try:
-            process = start_session(self.store, self.project, self.cli, self.selected_model.id, resume,
-                                    bypass_permissions=bypass_permissions, connection=self.gateway.connection["id"],
-                                    **({"conversation": conversation} if conversation else {}),
-                                    **({"worktree": worktree} if worktree is not None else {}),
-                                    **({"fork": True} if fork else {}))
-        except LauncherBusy as error:
-            self.show_info(str(error), origin="sessao")
-            return
-        except (LauncherError, OSError, ValueError) as error:
-            self.show_error(str(error))
-            return
+        options = {"bypass_permissions": bypass_permissions, "connection": self.gateway.connection["id"],
+                   **({"conversation": conversation} if conversation else {}),
+                   **({"worktree": worktree} if worktree is not None else {}),
+                   **({"fork": True} if fork else {})}
         title = session_title(self.project, self.cli, self.store.home)
+        task = SessionStartTask(self.store, self.project, self.cli, self.selected_model.id, resume, options, title,
+                                self.gateway.connection["id"], bypass_permissions, worktree, fork)
+        self.starting_session = True
+        self.set_footer("abrindo", f"Abrindo {title}…", busy=True)
+        self.update_actions()
+        run_task(task, lambda result, _unused="": self.finish_launch(task, result))
+
+    def finish_launch(self, task: "SessionStartTask", result) -> None:
+        """Conclui a abertura da sessão na thread da interface: erro vira aviso na faixa; sucesso registra o processo,
+        lembra a escolha no projeto (o que foi pedido, não a seleção de agora) e escreve o rodapé."""
+        self.starting_session = False
+        self.end_footer("abrindo")
+        self.update_actions()
+        if isinstance(result, LauncherBusy):
+            self.show_info(str(result), origin="sessao")
+            return
+        if isinstance(result, Exception):
+            self.show_error(str(result) or type(result).__name__)
+            return
+        process = result
+        title = task.title
         if process is not None:
             self.sessions.append((process, title))
             self.sync_session_timer()
         self.bypass_checkbox.setChecked(self.bypass_default)
         try:
             fresh = Store(self.store.home)
-            project = fresh.find(self.project["id"])
-            fresh.remember(project, fresh.find_connection(self.gateway.connection["id"]), self.cli,
-                           base_model(self.selected_model.id))
+            project = fresh.find(task.project["id"])
+            fresh.remember(project, fresh.find_connection(task.connection_id), task.cli, base_model(task.model))
             self.store = fresh
-            self.project = project
-            self.populate_projects(project["id"])  # o projeto aberto sobe para o topo da lista
+            current = self.project["id"] if self.project else project["id"]
+            self.project = fresh.find(current)
+            self.populate_projects(current)  # o projeto aberto sobe para o topo da lista
         except (LauncherError, OSError, ValueError) as error:
             self.show_error(f"A janela abriu, mas não foi possível salvar a preferência: {error}")
-        mode = " · bypass ativo" if bypass_permissions else ""
-        mode += " · em worktree" if worktree is not None else ""
-        mode += " · cópia da conversa" if fork else ""
+        mode = " · bypass ativo" if task.bypass else ""
+        mode += " · em worktree" if task.worktree is not None else ""
+        mode += " · cópia da conversa" if task.fork else ""
         self.set_footer("sessao", f"{self.quota_note()}Janela aberta: {title}{mode}. A janela verifica a conexão antes de iniciar.")
-        note = self.shared_resume_note() if resume else None
+        note = self.shared_resume_note() if task.resume else None
         if note:
             self.show_info(note, origin="pasta")
         if terminal.find(ROOT) is None:
@@ -4170,13 +4250,34 @@ def import_argument(arguments: list[str]) -> str | None:
     return None
 
 
-def main(arguments: list[str] | None = None):
-    """Abre a interface (apagando antes o cache das versões anteriores) e devolve o código do loop de eventos."""
+class InstanceBridge(QObject):
+    """Leva o pedido da segunda instância, recebido numa thread, para a thread da interface e só então o confirma."""
+    requested = Signal(dict)
+
+    def __init__(self, window: "LauncherWindow", instance):
+        super().__init__(window)
+        self.window, self.instance = window, instance
+        self.requested.connect(self.handle)
+        instance.listen(self.requested.emit)
+
+    @Slot(dict)
+    def handle(self, request: dict) -> None:
+        try:
+            self.window.bring_to_front(request)
+        finally:
+            self.instance.acknowledge()
+
+
+def main(arguments: list[str] | None = None, instance=None):
+    """Abre a interface (apagando antes o cache das versões anteriores) e devolve o código do loop de eventos.
+    `instance` é o dono da pasta de dados (platform.instance): a segunda instância o aciona para trazer esta janela."""
     arguments = list(sys.argv[1:] if arguments is None else arguments)
     cache.prune_old_versions()
     application = create_application()
     window = LauncherWindow()
     window.show()
+    if instance:
+        window.instance_bridge = InstanceBridge(window, instance)
     package = import_argument(arguments)
     if package:
         QTimer.singleShot(0, lambda: window.import_profile(package))

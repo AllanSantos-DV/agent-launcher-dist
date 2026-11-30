@@ -253,12 +253,12 @@ def copy_name(name: str, taken: set[str]) -> str:
             return candidate
 
 
-class ConnectionForm(QDialog):
+class ConnectionForm(GrowingDialog):
     """Formulário gerado pelos FIELDS do conector. Editar: chave em branco mantém a salva. Duplicar (`source`): vem
     preenchido com os campos da conexão de origem e salva uma conexão nova; a chave não é copiada."""
 
     def __init__(self, home: Path, connection: dict | None = None, parent=None, source: dict | None = None):
-        super().__init__(parent)
+        super().__init__(parent, QSize(560, 0))
         self.home = home
         self.connection = connection
         self.source = connection or source
@@ -267,10 +267,7 @@ class ConnectionForm(QDialog):
         store = Store(home)
         self.modules, errors = store.connectors()
         self.setWindowTitle("Editar conexão" if connection else "Duplicar conexão" if source else "Nova conexão")
-        self.setMinimumWidth(560)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
-        layout.setSpacing(12)
+        layout = self.body_layout
         self.kind = ReadableCombo()
         self.kind.setAccessibleName("Tipo de provedor")
         for name, module in self.modules.items():
@@ -312,7 +309,7 @@ class ConnectionForm(QDialog):
         self.save_button.setDefault(True)
         self.save_button.clicked.connect(lambda: self.save())
         actions.addWidget(self.save_button)
-        layout.addLayout(actions)
+        self.footer_layout.addLayout(actions)
         self.kind.currentIndexChanged.connect(self.build_fields)
         self.build_fields()
 

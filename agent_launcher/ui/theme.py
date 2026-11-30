@@ -2,7 +2,7 @@ import functools
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -528,6 +528,10 @@ class RowsTable(QTableWidget):
         return QSize(super().minimumSizeHint().width(), self.rows_height())
 
 
+LIST_SHARE_OF_SCREEN = 0.55
+ARROW_ZONE = 12
+
+
 class ReadableCombo(QComboBox):
     """Combo box whose open list follows the stylesheet item rules (dark text on white, 40 px rows) and is wide enough
     for every name next to the "Em uso" mark; the default menu-style delegate paints the list with the combo's own text
@@ -543,12 +547,40 @@ class ReadableCombo(QComboBox):
         metrics = QFontMetrics(view.font())
         widest = max((metrics.horizontalAdvance(self.itemText(row)) for row in range(self.count())), default=0)
         view.setMinimumWidth(widest + 2 * CurrentMark.PADDING + self.itemDelegate().mark_width() + 8)
+        view.window().setMaximumHeight(self.popup_height_limit())
         super().showPopup()
 
+    def paintEvent(self, event) -> None:
+        """Pinta a caixa e, por cima, a divisória e a seta para baixo que a distinguem de um botão ou de um cartão; a cor
+        é a do texto da própria caixa, então vale nos temas claro e escuro e no trilho escuro."""
+        super().paintEvent(event)
+        group = QPalette.ColorGroup.Normal if self.isEnabled() else QPalette.ColorGroup.Disabled
+        color = QColor(self.palette().color(group, QPalette.ColorRole.Text))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        left, middle = self.width() - ARROW_ZONE - 1, self.height() / 2
+        divider = QColor(color)
+        divider.setAlpha(70)
+        painter.setPen(QPen(divider, 1))
+        painter.drawLine(left, 8, left, self.height() - 9)
+        pen = QPen(color, 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        center = left + ARROW_ZONE / 2 + 0.5
+        painter.drawPolyline([QPointF(center - 3, middle - 1.5), QPointF(center, middle + 1.5), QPointF(center + 3, middle - 1.5)])
+
+    def popup_height_limit(self) -> int:
+        """Altura máxima da lista aberta: pouco mais da metade da área útil da tela da caixa, para a lista nunca cobrir a
+        tela inteira (a barra de rolagem da própria lista leva ao resto)."""
+        from agent_launcher.ui import placement
+        area = placement.popup_area(placement.screen_for(self.window().frameGeometry())).height()
+        return max(self.view().sizeHintForRow(0) * 4, int(area * LIST_SHARE_OF_SCREEN))
+
     def tighten(self) -> None:
-        """Keeps the text clear of the arrow with 4 px instead of the stylesheet's 25: the filter row of the main window
-        needs the 21 px per combo to stay on one line."""
-        self.setStyleSheet("QComboBox { padding-right: 4px; }")
+        """Keeps the text clear of the arrow with its own zone instead of the stylesheet's 25 px: the filter row of the main
+        window needs the 3 px per combo to stay on one line."""
+        self.setStyleSheet(f"QComboBox {{ padding-right: {ARROW_ZONE}px; }}")
 
     def fit_to_items(self) -> None:
         """Minimum width that shows the longest item whole: the stylesheet's min-width would otherwise let a crowded
@@ -823,6 +855,7 @@ QLineEdit:focus, QComboBox:focus { border: 1px solid #286046; }
 QLineEdit { placeholder-text-color: #60725f; }
 QComboBox { min-width: 102px; padding-right: 25px; }
 QComboBox::drop-down { border: 0; width: 25px; }
+QComboBox:hover, QComboBox:on { border: 1px solid #286046; }
 QComboBox QAbstractItemView, QFrame#sidebar QComboBox QAbstractItemView { background: #ffffff; color: #233e32; font-size: 14px; selection-background-color: #e3eddf; selection-color: #193d2b; padding: 4px; border: 1px solid #d5ded1; outline: 0; }
 QComboBox QAbstractItemView::item, QFrame#sidebar QComboBox QAbstractItemView::item { min-height: 40px; padding: 0 12px; color: #233e32; }
 QComboBox QAbstractItemView::item:selected, QFrame#sidebar QComboBox QAbstractItemView::item:selected { background: #e3eddf; color: #193d2b; }
@@ -830,6 +863,7 @@ QFrame#sidebar QLineEdit { background: #264c3f; color: #f0f5e9; border: 1px soli
 QFrame#sidebar QLineEdit:focus { border: 1px solid #bbd7a8; }
 QFrame#sidebar QLineEdit { placeholder-text-color: #c4d8c6; }
 QFrame#sidebar QComboBox { background: #264c3f; color: #f0f5e9; border: 1px solid #50715d; }
+QFrame#sidebar QComboBox:hover, QFrame#sidebar QComboBox:on { border: 1px solid #bbd7a8; }
 QPushButton, QToolButton { background: #ffffff; border: 1px solid #d5ded1; border-radius: 8px; padding: 9px 14px; font-weight: 600; }
 QPushButton:hover, QToolButton:hover { background: #e9efdf; border-color: #abc19f; }
 QPushButton:pressed, QToolButton:pressed { background: #dce8d5; }
