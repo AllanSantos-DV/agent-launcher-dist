@@ -7,7 +7,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QGuiApplication,
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QMenu,
-    QListWidget, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionComboBox, QTableWidget, QVBoxLayout,
+    QListWidget, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionComboBox, QTableWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -768,8 +768,69 @@ class FlowRow(QWidget):
             self.box.setDirection(direction)
 
 
+class CappedScroll(QScrollArea):
+    """Área de rolagem que cresce com o conteúdo até `cap` px e a partir daí rola. Sem o teto, um conteúdo mais alto que a
+    janela espremeria os controles vizinhos em vez de rolar."""
+
+    def __init__(self, content: QWidget, parent=None):
+        super().__init__(parent)
+        self.cap = 1 << 20
+        self.fitting = False
+        self.setObjectName("page")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(content)
+        content.installEventFilter(self)
+
+    def set_cap(self, cap: int) -> None:
+        self.cap = cap
+        self._fit()
+
+    def eventFilter(self, watched, event):
+        if watched is self.widget() and event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Resize):
+            self._fit()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        if self.fitting:
+            return
+        layout = self.widget().layout()
+        width = self.viewport().width()
+        wanted = layout.totalHeightForWidth(width) if layout.hasHeightForWidth() else layout.sizeHint().height()
+        height = min(wanted, self.cap)
+        if self.height() == height:
+            return
+        self.fitting = True
+        try:
+            self.setFixedHeight(height)
+            self._relayout_ancestors()
+        finally:
+            self.fitting = False
+        if self.viewport().width() != width:
+            self._fit()
+
+    def _relayout_ancestors(self) -> None:
+        """Refaz já o layout das colunas acima: a altura nova valeria só no próximo ciclo de eventos, e uma medida feita
+        logo depois de mostrar a janela veria a área ainda no tamanho velho."""
+        top = None
+        parent = self.parentWidget()
+        while parent is not None and not parent.isWindow():
+            if parent.layout() is not None:
+                parent.layout().invalidate()
+                top = parent.layout()
+            parent = parent.parentWidget()
+        if top is not None:
+            top.activate()
+
+
 class CardGrid(QWidget):
-    """Tool cards in three columns, or two when the area is too narrow for three readable cards."""
+    """Tool cards in three columns, two when the area is too narrow for three readable cards and one below that."""
 
     MIN_CARD = 200
     SPACING = 12
@@ -782,13 +843,15 @@ class CardGrid(QWidget):
         self.grid.setSpacing(self.SPACING)
         self.grid.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(2 * self.MIN_CARD + self.SPACING)
+        self.setMinimumWidth(self.MIN_CARD)
         self.columns = 0
         self.arrange(3)
 
     @classmethod
     def columns_for(cls, width: int) -> int:
-        return 3 if width >= 3 * cls.MIN_CARD + 2 * cls.SPACING else 2
+        if width >= 3 * cls.MIN_CARD + 2 * cls.SPACING:
+            return 3
+        return 2 if width >= 2 * cls.MIN_CARD + cls.SPACING else 1
 
     def arrange(self, columns: int) -> None:
         if columns != self.columns:

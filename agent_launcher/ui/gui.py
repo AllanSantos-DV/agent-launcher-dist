@@ -45,7 +45,7 @@ from agent_launcher.ui.connections import ConnectionsDialog, quota_warning, spli
 from agent_launcher.ui.instructions import InstructionsDialog, release_notes_available
 from agent_launcher.ui.text import conversation_usages, label_of
 from agent_launcher.ui.theme import (
-    ACCENT_NAMES, DANGER, GREEN, INFO, MENU_SELECTED, MUTED, THEME_NAMES, WARN, CardGrid, CliButton, DangerMenu, ElidedLabel,
+    ACCENT_NAMES, DANGER, GREEN, INFO, MENU_SELECTED, MUTED, THEME_NAMES, WARN, CappedScroll, CardGrid, CliButton, DangerMenu, ElidedLabel,
     FlowRow, InfoStrip, NoticeStrip, ReadableCombo, RowsTable, StatusLine, bind_icon, bind_style, icon, label, plural, save_text_file, tone, tone_item,
 )
 from agent_launcher.update import updater
@@ -1712,6 +1712,8 @@ class ModelTable(QTableWidget):
 class LauncherWindow(QMainWindow):
     NARROW_WINDOW = 1000
     NARROW_SIDE = 20
+    DOCK_SHARE = 0.5
+    DOCK_MIN_CAP = 120
     WIDE_SIDE = 32
 
     def __init__(self, store: Store | None = None, auto_refresh: bool = True):
@@ -1807,6 +1809,7 @@ class LauncherWindow(QMainWindow):
     def resizeEvent(self, event):
         """Na janela estreita as margens laterais do conteúdo caem de 32 para 20 px: a tabela de modelos ganha 24 px."""
         super().resizeEvent(event)
+        self.dock_scroll.set_cap(max(self.DOCK_MIN_CAP, int(event.size().height() * self.DOCK_SHARE)))
         side = self.NARROW_SIDE if event.size().width() < self.NARROW_WINDOW else self.WIDE_SIDE
         for layout, top, bottom in self.side_margins:
             if layout.contentsMargins().left() != side:
@@ -1980,10 +1983,16 @@ class LauncherWindow(QMainWindow):
         column.addWidget(self.page, 1)
         dock_frame = QFrame()
         dock_frame.setObjectName("actionsBar")
-        dock = QVBoxLayout(dock_frame)
+        dock_content = QWidget()
+        dock_content.setObjectName("page")
+        dock = QVBoxLayout(dock_content)
         dock.setContentsMargins(32, 12, 32, 18)
         self.side_margins.append((dock, 12, 18))
         dock.setSpacing(8)
+        self.dock_scroll = CappedScroll(dock_content)
+        dock_outer = QVBoxLayout(dock_frame)
+        dock_outer.setContentsMargins(0, 0, 0, 0)
+        dock_outer.addWidget(self.dock_scroll)
         column.addWidget(dock_frame)
         top = FlowRow(12)
         self.project_title = ElidedLabel("Escolha um projeto")
@@ -2054,23 +2063,18 @@ class LauncherWindow(QMainWindow):
         self.cli_buttons["claude"].setChecked(True)
         self.cli_grid = CardGrid(list(self.cli_buttons.values()))
         body.addWidget(self.cli_grid)
-        model_heading = QHBoxLayout()
-        model_heading.addWidget(label("Modelo da sessão", "section"))
+        model_heading = FlowRow(12)
+        model_heading.add(label("Modelo da sessão", "section"))
         self.catalog_tag = label("", "tag")
         self.catalog_tag.hide()
-        model_heading.addWidget(self.catalog_tag)
-        model_heading.addStretch()
+        model_heading.add(self.catalog_tag)
         self.model_count = label("", "muted")
-        model_heading.addWidget(self.model_count)
-        body.addLayout(model_heading)
+        model_heading.add(self.model_count, 1, Qt.AlignmentFlag.AlignRight)
+        body.addWidget(model_heading)
         filters = FlowRow(8)
-        search_box = QWidget()
-        search_row = QHBoxLayout(search_box)
-        search_row.setContentsMargins(0, 0, 0, 0)
+        search_box = FlowRow(8)
         tools = FlowRow(8)
-        choices_box = QWidget()
-        choices_row = QHBoxLayout(choices_box)
-        choices_row.setContentsMargins(0, 0, 0, 0)
+        choices_box = FlowRow(8)
         actions_box = QWidget()
         actions_row = QHBoxLayout(actions_box)
         actions_row.setContentsMargins(0, 0, 0, 0)
@@ -2079,17 +2083,17 @@ class LauncherWindow(QMainWindow):
         self.model_search.setAccessibleName("Buscar modelos")
         bind_icon(self.model_search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition), "search", MUTED)
         self.model_search.textChanged.connect(self.populate_models)
-        search_row.addWidget(self.model_search, 1)
+        search_box.add(self.model_search, 1, width=lambda: self.model_search.minimumSizeHint().width())
         self.provider_filter = ReadableCombo()
         self.provider_filter.tighten()
         self.provider_filter.setAccessibleName("Filtrar provider")
         self.provider_filter.currentIndexChanged.connect(self.populate_models)
-        search_row.addWidget(self.provider_filter)
+        search_box.add(self.provider_filter, width=lambda: self.provider_filter.minimumSizeHint().width())
         self.source_filter = ReadableCombo()
         self.source_filter.tighten()
         self.source_filter.setAccessibleName("Filtrar fonte")
         self.source_filter.currentIndexChanged.connect(self.populate_models)
-        search_row.addWidget(self.source_filter)
+        search_box.add(self.source_filter, width=lambda: self.source_filter.minimumSizeHint().width())
         self.source_filter.hide()
         self.media_filter = ReadableCombo()
         self.media_filter.tighten()
@@ -2098,7 +2102,7 @@ class LauncherWindow(QMainWindow):
             self.media_filter.addItem(text, field)
         self.media_filter.fit_to_items()
         self.media_filter.currentIndexChanged.connect(self.populate_models)
-        choices_row.addWidget(self.media_filter)
+        choices_box.add(self.media_filter, width=lambda: self.media_filter.minimumSizeHint().width())
         self.model_order = ReadableCombo()
         self.model_order.tighten()
         self.model_order.setAccessibleName("Ordenar modelos")
@@ -2107,7 +2111,7 @@ class LauncherWindow(QMainWindow):
             self.model_order.setItemData(self.model_order.count() - 1, MODEL_ORDER_TIPS[order], Qt.ItemDataRole.ToolTipRole)
         self.model_order.fit_to_items()
         self.model_order.currentIndexChanged.connect(self.populate_models)
-        choices_row.addWidget(self.model_order)
+        choices_box.add(self.model_order, width=lambda: self.model_order.minimumSizeHint().width())
         self.copy_models_button = button("Copiar lista", "copy", "ghost")
         self.copy_models_button.setAccessibleName("Copiar lista")
         self.copy_models_button.setToolTip("Copia a lista como está filtrada, separada por tabulação, para colar numa planilha")
@@ -2118,13 +2122,12 @@ class LauncherWindow(QMainWindow):
         self.refresh_button.setToolTip("Atualizar catálogo e verificar proxy (F5)")
         self.refresh_button.clicked.connect(lambda: self.refresh_catalog(True))
         actions_row.addWidget(self.refresh_button)
-        tools.add(choices_box, width=lambda: choices_box.minimumSizeHint().width())
+        tools.add(choices_box, width=lambda: choices_box.sizeHint().width())
         tools.add(actions_box, width=lambda: actions_box.minimumSizeHint().width())
         # Numa linha só enquanto tudo cabe nas larguras mínimas (o filtro de provider pede o item mais longo inteiro);
         # na janela estreita as partes descem uma para cada linha em vez de saírem da janela.
-        filters.add(search_box, 1, width=lambda: search_box.minimumSizeHint().width())
-        filters.add(tools, width=lambda: choices_box.minimumSizeHint().width() + tools.box.spacing()
-                    + actions_box.minimumSizeHint().width())
+        filters.add(search_box, 1, width=lambda: search_box.sizeHint().width())
+        filters.add(tools, width=lambda: tools.sizeHint().width())
         body.addWidget(filters)
         self.model_table = ModelTable(0, 0)
         self.model_table.verticalHeader().hide()
@@ -2208,8 +2211,9 @@ class LauncherWindow(QMainWindow):
         self.install_cli_button.setMinimumHeight(44)
         self.install_cli_button.clicked.connect(self.install_cli)
         self.install_cli_button.hide()
-        buttons_box = QWidget()
-        buttons = QHBoxLayout(buttons_box)
+        buttons_box = FlowRow(8)
+        secondary_box = QWidget()
+        buttons = QHBoxLayout(secondary_box)
         buttons.setContentsMargins(0, 0, 0, 0)
         self.installing_cli = False
         self.plan_button = QToolButton()
@@ -2228,7 +2232,8 @@ class LauncherWindow(QMainWindow):
         self.launch_button = button("Nova sessão", "arrow", "primary")
         self.launch_button.setMinimumHeight(44)
         self.launch_button.clicked.connect(lambda: self.launch_session(False))
-        buttons.addWidget(self.launch_button)
+        buttons_box.add(secondary_box, 0, Qt.AlignmentFlag.AlignRight)
+        buttons_box.add(self.launch_button, 0, Qt.AlignmentFlag.AlignRight)
         # Na janela estreita, Instalar sobe para uma linha própria em vez de espremer os botões da sessão.
         buttons_flow.add(self.install_cli_button, 0, Qt.AlignmentFlag.AlignRight)
         buttons_flow.add(buttons_box, 0, Qt.AlignmentFlag.AlignRight)
