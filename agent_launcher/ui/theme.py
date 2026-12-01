@@ -780,7 +780,6 @@ class CappedScroll(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWidget(content)
         content.installEventFilter(self)
 
@@ -803,6 +802,8 @@ class CappedScroll(QScrollArea):
         layout = self.widget().layout()
         width = self.viewport().width()
         wanted = layout.totalHeightForWidth(width) if layout.hasHeightForWidth() else layout.sizeHint().height()
+        if self.widget().minimumSizeHint().width() > width:
+            wanted += self.horizontalScrollBar().sizeHint().height()
         height = min(wanted, self.cap)
         if self.height() == height:
             return

@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from shiboken6 import isValid
 from PySide6.QtCore import QEvent, QFileSystemWatcher, QObject, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
@@ -1713,7 +1714,7 @@ class LauncherWindow(QMainWindow):
     NARROW_WINDOW = 1000
     NARROW_SIDE = 20
     DOCK_SHARE = 0.5
-    DOCK_MIN_CAP = 120
+    DOCK_MIN_CAP = 48
     WIDE_SIDE = 32
 
     def __init__(self, store: Store | None = None, auto_refresh: bool = True):
@@ -1809,11 +1810,25 @@ class LauncherWindow(QMainWindow):
     def resizeEvent(self, event):
         """Na janela estreita as margens laterais do conteúdo caem de 32 para 20 px: a tabela de modelos ganha 24 px."""
         super().resizeEvent(event)
-        self.dock_scroll.set_cap(max(self.DOCK_MIN_CAP, int(event.size().height() * self.DOCK_SHARE)))
         side = self.NARROW_SIDE if event.size().width() < self.NARROW_WINDOW else self.WIDE_SIDE
         for layout, top, bottom in self.side_margins:
             if layout.contentsMargins().left() != side:
                 layout.setContentsMargins(side, top, side, bottom)
+        self.fit_dock()
+
+    def eventFilter(self, watched, event) -> bool:
+        """Os botões da sessão mudam de altura sem a janela mudar (Bypass, Instalar): o teto dos avisos acompanha."""
+        if (watched is self.__dict__.get("dock_actions") and isValid(self.__dict__.get("dock_timer"))
+                and event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Resize)):
+            self.dock_timer.start()
+        return super().eventFilter(watched, event)
+
+    def fit_dock(self) -> None:
+        """O teto do rodapé vale para os avisos; os botões da sessão ficam fora da rolagem, sempre inteiros embaixo."""
+        layout = self.dock_actions.layout()
+        width = self.dock_actions.width()
+        actions = layout.totalHeightForWidth(width) if layout.hasHeightForWidth() else layout.sizeHint().height()
+        self.dock_scroll.set_cap(max(self.DOCK_MIN_CAP, int(self.height() * self.DOCK_SHARE) - actions))
 
     def _build(self):
         root = QWidget()
@@ -1986,13 +2001,25 @@ class LauncherWindow(QMainWindow):
         dock_content = QWidget()
         dock_content.setObjectName("page")
         dock = QVBoxLayout(dock_content)
-        dock.setContentsMargins(32, 12, 32, 18)
-        self.side_margins.append((dock, 12, 18))
+        dock.setContentsMargins(32, 12, 32, 0)
+        self.side_margins.append((dock, 12, 0))
         dock.setSpacing(8)
         self.dock_scroll = CappedScroll(dock_content)
+        self.dock_actions = QWidget()
+        self.dock_actions.setObjectName("page")
+        dock_actions = QVBoxLayout(self.dock_actions)
+        dock_actions.setContentsMargins(32, 8, 32, 18)
+        self.dock_actions.installEventFilter(self)
+        self.dock_timer = QTimer(self)
+        self.dock_timer.setSingleShot(True)
+        self.dock_timer.setInterval(0)
+        self.dock_timer.timeout.connect(self.fit_dock)
+        self.side_margins.append((dock_actions, 8, 18))
         dock_outer = QVBoxLayout(dock_frame)
         dock_outer.setContentsMargins(0, 0, 0, 0)
+        dock_outer.setSpacing(0)
         dock_outer.addWidget(self.dock_scroll)
+        dock_outer.addWidget(self.dock_actions)
         column.addWidget(dock_frame)
         top = FlowRow(12)
         self.project_title = ElidedLabel("Escolha um projeto")
@@ -2240,7 +2267,7 @@ class LauncherWindow(QMainWindow):
         actions.add(buttons_flow, 0, Qt.AlignmentFlag.AlignRight,
                     width=lambda: sum(part.sizeHint().width() for part in (self.install_cli_button, buttons_box)
                                       if part.isVisibleTo(buttons_flow)) + buttons_flow.box.spacing())
-        dock.addWidget(actions)
+        dock_actions.addWidget(actions)
         layout.addWidget(content, 1)
 
     def populate_projects(self, preferred=None):
