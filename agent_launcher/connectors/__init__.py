@@ -11,6 +11,8 @@ Um conector é um módulo Python com:
            {"messages": URL base Anthropic Messages (o cliente acrescenta /v1/messages) ou None,
             "responses": URL base OpenAI Responses (termina em /v1; o cliente acrescenta /responses) ou None,
             "chat_completions": URL base OpenAI Chat Completions (termina em /v1) ou None,
+            "native": texto (não é URL) que descreve o serviço de um destino que fala direto com o próprio fornecedor, ou
+                      None; só o Antigravity CLI o consome, nenhum destino HTTP,
             "any_model": True quando o host traduz qualquer modelo para os protocolos que serve,
             "messages_auth": "bearer" (Authorization: Bearer) ou "api_key" (header x-api-key)}
            O formato antigo ({"claude", "codex", "claude_auth"}) continua aceito: normalize_targets() o traduz.
@@ -70,7 +72,7 @@ from pathlib import Path
 
 from agent_launcher.domain.user_modules import load_user_modules
 
-PROTOCOLS = ("messages", "responses", "chat_completions")
+PROTOCOLS = ("messages", "responses", "chat_completions", "native")
 LEGACY = {"claude": "messages", "codex": "responses"}
 
 
@@ -118,7 +120,7 @@ def normalize_targets(raw: dict) -> dict:
 
 
 BUILTIN_NAMES = ("litellm", "ninerouter", "omniroute", "openrouter", "anthropic", "openai",
-                 "anthropic_compatible", "openai_compatible", "ollama")
+                 "anthropic_compatible", "openai_compatible", "ollama", "antigravity")
 BUILTIN = tuple(importlib.import_module(f"{__name__}.{name}") for name in BUILTIN_NAMES)
 
 

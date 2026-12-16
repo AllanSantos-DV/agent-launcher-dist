@@ -394,6 +394,7 @@ def client_config(port: int, protocols, shell: str = "powershell") -> str:
     unknown = served - set(PROTOCOLS)
     if unknown:
         raise LauncherError(f"Protocolo desconhecido: {', '.join(sorted(unknown))}.")
+    served.discard("native")
     if not served:
         raise LauncherError("A conexão não serve nenhum protocolo que o endpoint local repasse.")
     root = f"http://127.0.0.1:{port}"

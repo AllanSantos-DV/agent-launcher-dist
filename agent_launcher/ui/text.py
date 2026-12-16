@@ -1631,6 +1631,20 @@ def describe_cli_version(found: dict) -> str:
         f"; {found['running']} sessão(ões) aberta(s) seguem na versão antiga até reabrir" if found["running"] else "")
 
 
+def show_clis() -> None:
+    """`launcher cli`: onde está cada ferramenta que o launcher instala, a versão das CLIs com atualização automática e, nas
+    que têm login próprio (Antigravity), o estado da conta."""
+    for cli in clis.installable():
+        located = clis.locate(cli)
+        print(f"{clis.label(cli)}: {located or 'não instalado'}")
+        found = cli_update.check(cli) if cli in clis.NAMES and clis.find(cli) else None
+        if found:
+            print("  " + describe_cli_version(found))
+        account = registry.get(cli).account_state() if located else None
+        if account:
+            print(f"  Conta: {account[1]}")
+
+
 def update_clis(targets) -> int:
     """`launcher cli --update`: atualiza e conta o resultado de cada CLI; arquivo preso adia sem contar como falha."""
     status = 0
@@ -1790,11 +1804,7 @@ def main(arguments: list[str] | None = None) -> int:
                 return 0 if all(clis.ensure(cli) for cli in targets) else 1
             if options.update:
                 return update_clis(tuple(clis.NAMES) if options.update == "all" else (options.update,))
-            for cli in clis.installable():
-                print(f"{clis.label(cli)}: {clis.locate(cli) or 'não instalado'}")
-                found = cli_update.check(cli) if cli in clis.NAMES and clis.find(cli) else None
-                if found:
-                    print("  " + describe_cli_version(found))
+            show_clis()
         elif options.action == "terminal":
             if options.install or options.zip:
                 return 0 if terminal.ensure(ROOT, options.zip.resolve() if options.zip else None) else 1

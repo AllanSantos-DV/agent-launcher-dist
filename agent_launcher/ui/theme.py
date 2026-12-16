@@ -831,10 +831,12 @@ class CappedScroll(QScrollArea):
 
 
 class CardGrid(QWidget):
-    """Tool cards in three columns, two when the area is too narrow for three readable cards and one below that."""
+    """Tool cards in three columns, two when the area is too narrow for three readable cards and one below that. More than
+    six cards go in four columns when they fit, so the grid stays at two rows."""
 
     MIN_CARD = 200
     SPACING = 12
+    TWO_ROWS = 6
 
     def __init__(self, cards: list, parent=None):
         super().__init__(parent)
@@ -849,7 +851,9 @@ class CardGrid(QWidget):
         self.arrange(3)
 
     @classmethod
-    def columns_for(cls, width: int) -> int:
+    def columns_for(cls, width: int, count: int = 0) -> int:
+        if count > cls.TWO_ROWS and width >= 4 * cls.MIN_CARD + 3 * cls.SPACING:
+            return 4
         if width >= 3 * cls.MIN_CARD + 2 * cls.SPACING:
             return 3
         return 2 if width >= 2 * cls.MIN_CARD + cls.SPACING else 1
@@ -861,7 +865,7 @@ class CardGrid(QWidget):
                 self.grid.removeWidget(card)
             for index, card in enumerate(self.cards):
                 self.grid.addWidget(card, index // columns, index % columns)
-            for column in range(3):
+            for column in range(4):
                 self.grid.setColumnStretch(column, 1 if column < columns else 0)
         self.refit()
 
@@ -878,7 +882,7 @@ class CardGrid(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.arrange(self.columns_for(event.size().width()))
+        self.arrange(self.columns_for(event.size().width(), len(self.cards)))
 
 
 STYLE = """

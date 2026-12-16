@@ -1,6 +1,6 @@
 # Agent Launcher
 
-Abre **Claude Code**, **Codex**, **GitHub Copilot CLI** e **Aider** (agente local, opcional) nos seus projetos, e configura o chat do Copilot no
+Abre **Claude Code**, **Codex**, **GitHub Copilot CLI**, **Aider** (agente local, opcional) e **Antigravity** (agente do Google, com a conta Google) nos seus projetos, e configura o chat do Copilot no
 **VS Code** e o **GitHub Copilot app**, usando o provedor de modelos que você escolher: um proxy LiteLLM ou host próprio
 (inclusive na rede ou por VPN), roteadores como **9router**, **OmniRoute** e **OpenRouter**, as APIs da **Anthropic** e da
 **OpenAI**, um **Ollama** neste computador, ou qualquer host compatível com Anthropic Messages, OpenAI Responses ou Chat Completions.
@@ -83,6 +83,7 @@ instalar". Um clique instala, por usuário e sem admin, uma ferramenta por vez:
 | Codex | instalador oficial (`chatgpt.com/codex/install.ps1`), depois `npm install -g` | indeterminado até concluir |
 | Copilot CLI | `npm install -g @github/copilot`, depois winget | indeterminado até concluir |
 | Aider | `uv` (o winget instala o `uv` se faltar) cria um ambiente próprio em `~/.agent-launcher/tools/aider` com o Python 3.12 e instala o `aider-chat` 0.86.2 fixado | indeterminado até concluir |
+| Antigravity | `install.ps1` oficial do Google (`antigravity.google/cli/install.ps1`) rodado com `--skip-path`; a assinatura do Google e o `agy --version` são conferidos; o `agy.exe` fica em `%LOCALAPPDATA%\agy\bin` | indeterminado até concluir |
 | VS Code | instalador de usuário baixado da API de update da Microsoft, com SHA-256 e assinatura conferidos, depois winget | proporcional no download |
 | Copilot app | instalador da última release de `github/app`, com SHA-256 e assinatura conferidos, depois winget | proporcional no download |
 
@@ -140,12 +141,13 @@ ou Entra ID, Store removida ou restrita, MSIX por usuário bloqueado, winget des
 | Codex | aba do Windows Terminal | OpenAI Responses | — |
 | GitHub Copilot CLI | aba do Windows Terminal | Messages (Claude), Responses (GPT-5 em diante), Chat Completions (os outros) | não precisa |
 | Aider | aba do Windows Terminal | Chat Completions | — |
+| Antigravity (`agy`) | aba do Windows Terminal | nativo do Google, com a conta Google | — |
 | VS Code | janela do VS Code no perfil **Agent Launcher** | os três, pelo endpoint local | não precisa |
 | GitHub Copilot app | o app, com o provider **Agent Launcher — conexão** | Responses (GPT-5 em diante) e Chat Completions, pelo endpoint local | o app pede conta GitHub |
 
 Os de terminal recebem a conexão só no ambiente do processo da sessão: nada é gravado na configuração deles. Todos
 se instalam pelo cartão (veja [Instalar as ferramentas](#instalar-as-ferramentas)). Claude Code e Codex têm sessão
-controlada pelo orquestrador; o Copilot CLI e o Aider não.
+controlada pelo orquestrador; o Copilot CLI, o Aider e o Antigravity não.
 
 **Aider (agente local).** Edita por texto, sem chamada de ferramenta nativa, e por isso funciona com modelo pequeno e local: com
 `qwen3:4b` num Ollama local ele fez 3 de 3 tarefas pequenas, enviando cerca de mil tokens por tarefa. Aparece para toda conexão
@@ -153,6 +155,16 @@ que serve Chat Completions. Com a conexão **Ollama (local)** a sessão usa a ro
 janela de 16384 tokens (`num_ctx`), porque sem isso o Ollama usa uma janela bem menor; nas outras conexões usa a rota
 OpenAI-compatível (`openai/`). A sessão abre sem telemetria, sem aviso de versão e sem a pergunta de modelo desconhecido;
 **Sem pedir permissão** vira `--yes-always`. O Aider grava `.aider.*` na pasta do projeto; **Retomar última** passa `--restore-chat-history` quando a pasta tem `.aider.chat.history.md` (não há lista de conversas para escolher).
+
+**Antigravity (agente do Google).** O `agy` roda os modelos Gemini no agente nativo do Google, com a sua conta Google.
+Instale pelo cartão (ou `launcher cli --install antigravity`), entre com `agy login` (ou `agy login --no-browser`) e cadastre em
+**Conexões** o conector **Google Antigravity (conta Google)**, sem endereço nem chave: a conexão confere `agy login --status`
+e a lista de modelos vem de `agy models`. `launcher cli` mostra se a conta está logada. **O que não faz:** não passa por
+gateway nem pelo endpoint local, porque o `agy` só usa endereço próprio falando a API nativa do Gemini (`/v1beta/...`), que
+os hosts de Messages, Responses e Chat Completions não servem. **Sem pedir permissão** vira `--dangerously-skip-permissions`.
+O `agy` guarda uma base por conversa e só registra a pasta da última de cada uma: **Retomar última** abre essa conversa
+(`--conversation`), e a lista de conversas e o histórico mostram uma por pasta, sem título; o uso e o custo do
+Antigravity não entram no relatório de uso.
 
 **Achar o Ollama.** Em **Conexões**, o botão **Achar Ollama…** (e `launcher connections detect [--address URL] [--add] [--name NOME]` no modo
 texto) procura o Ollama no endereço padrão `http://127.0.0.1:11434` (ou no que você digitar), lista os modelos que ele tem e o que cada um

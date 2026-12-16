@@ -56,7 +56,8 @@ class Gateway:
 
     @property
     def url(self) -> str:
-        return self.targets.get("claude") or self.targets.get("codex") or self.protocols.get("chat_completions") or ""
+        return (self.targets.get("claude") or self.targets.get("codex") or self.protocols.get("chat_completions")
+                or self.protocols.get("native") or "")
 
     @property
     def token(self) -> str:

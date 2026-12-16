@@ -46,6 +46,7 @@ _GITHUB = 'CN="GitHub, Inc.", O="GitHub, Inc.", L=San Francisco, S=California, C
 SIGNERS = {"claude": 'CN="Anthropic, PBC", O="Anthropic, PBC", L=San Francisco, S=California, C=US',
            "codex": 'CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC", L=San Francisco, S=California, C=US',
            "copilot": _GITHUB, "copilot_app": _GITHUB,
+           "antigravity": "CN=Google LLC, O=Google LLC, L=Mountain View, S=California, C=US",
            "vscode": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"}
 NPM_PACKAGES = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex", "copilot": "@github/copilot"}
 NODE_MINIMUM = {"claude": 22, "codex": 18, "copilot": 22}

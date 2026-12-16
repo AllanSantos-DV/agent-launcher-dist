@@ -9,7 +9,7 @@ CLAUDE_FAMILIES = ("opus", "sonnet", "haiku", "fable")
 # Destinos que o config.json da 1.0 conhece (last_cli, models por conexão). Os outros destinos ficam em
 # selections.json (domain/store.py). A lista de destinos de verdade é o registro de adaptadores (harnesses/).
 CLIS = ("claude", "codex")
-NON_CHAT = re.compile(r"(?:^|[-./:])(?:image|realtime|audio|transcribe|tts|embedding|embed|rerank|moderation|search)(?:[-./:]|$)")
+NON_CHAT = re.compile(r"(?:^|[-./:])(?:image|realtime|live|nano-banana|audio|transcribe|tts|embedding|embed|rerank|moderation|search)(?:[-./:]|$)")
 VENDOR = re.compile(r"(?:^|[./])(?:claude-|gpt-|o[134](?:[-.]|$)|codex)", re.IGNORECASE)
 
 

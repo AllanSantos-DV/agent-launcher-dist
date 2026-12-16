@@ -17,6 +17,10 @@
   primeira é tentada de novo, e a resposta 2xx de uma conexão marcada tira a marca. Sem reserva (ou reserva inválida), o
   erro é repassado como é.
 - Log em ~/.agent-launcher/endpoint.log: método, rota, modelo, status e duração. Nunca corpo nem cabeçalho.
+- Assinatura de pensamento: o Gemini 3+ assina cada chamada de ferramenta (`extra_content.google.thought_signature`) e
+  recusa o histórico que a repete sem a assinatura, mas os clientes OpenAI-compatíveis descartam o campo. O endpoint
+  aprende o par (modelo, id da chamada) -> assinatura da resposta de Chat Completions e a devolve no pedido seguinte; id
+  desconhecido de modelo Gemini leva a assinatura de enchimento do Google.
 - Uso: o `usage` da resposta (JSON depois de enviado; SSE observado enquanto passa, sem
   segurar nenhum pedaço) vira uma linha em <raiz>/usage.jsonl, só com números. Falha no parse nunca afeta a resposta.
 - Encerra sozinho depois de IDLE_SECONDS sem requisição; o supervisor desliga o encerramento por ociosidade (o `serve`
@@ -40,6 +44,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -69,6 +74,8 @@ LINE_LIMIT = 1024 * 1024       # linha SSE maior que isso é descartada pelo obs
 
 
 INT64_MAX = 2 ** 63 - 1
+SIGNATURE_LIMIT = 2000   # pares (modelo, id da chamada) -> assinatura guardados; passando disso sai o mais antigo
+SKIP_SIGNATURE = "skip_thought_signature_validator"   # assinatura de enchimento que o Google aceita no lugar da real
 
 
 def strict_loads(data: bytes | str):
@@ -106,15 +113,98 @@ def usage_numbers(usage) -> dict | None:
     return None
 
 
+class SignatureStore:
+    """Assinaturas de pensamento aprendidas das respostas, por (modelo, id da chamada), com no máximo `limit` pares (sai
+    o mais antigo). Vive no servidor e some com ele; as threads do servidor a dividem sob uma trava."""
+
+    def __init__(self, limit: int = SIGNATURE_LIMIT):
+        self.limit, self._items, self._lock = limit, OrderedDict(), threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    def learn(self, model: str, call_id: str, signature: str) -> None:
+        with self._lock:
+            self._items[(model, call_id)] = signature
+            self._items.move_to_end((model, call_id))
+            while len(self._items) > self.limit:
+                self._items.popitem(last=False)
+
+    def get(self, model: str, call_id: str) -> str | None:
+        with self._lock:
+            return self._items.get((model, call_id))
+
+
+def signature_of(call) -> str | None:
+    """A `extra_content.google.thought_signature` (texto) de uma chamada de ferramenta, ou None."""
+    google = (call.get("extra_content") or {}).get("google") if isinstance(call.get("extra_content"), dict) else None
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) else None
+
+
+def learn_signatures(model: str, data, store: SignatureStore) -> None:
+    """Guarda o par id -> assinatura de cada chamada de ferramenta de uma resposta de Chat Completions: `message` das
+    escolhas (JSON) ou `delta` (chunk de SSE). Só vale chamada com `id` e assinatura em texto."""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    for choice in choices if isinstance(choices, list) else []:
+        if not isinstance(choice, dict):
+            continue
+        for key in ("message", "delta"):
+            part = choice.get(key)
+            calls = part.get("tool_calls") if isinstance(part, dict) else None
+            for call in calls if isinstance(calls, list) else []:
+                if isinstance(call, dict) and isinstance(call.get("id"), str) and (signature := signature_of(call)):
+                    store.learn(model, call["id"], signature)
+
+
+def restore_signatures(protocol: str, body: bytes, store: SignatureStore) -> bytes:
+    """Devolve ao Gemini a assinatura de pensamento que os clientes OpenAI-compatíveis descartam: cada chamada de ferramenta
+    de mensagem `assistant` sem `extra_content` recebe a assinatura aprendida para (modelo, id); sem ela, e sendo modelo
+    Gemini e id sem `__thought__` (a rota LiteLLM já leva a assinatura no id), a de enchimento do Google. Outro
+    protocolo, modelo que não é Gemini, chamada com `extra_content`, corpo que não é JSON ou nada a mudar: bytes intactos."""
+    if protocol != "chat_completions" or not body:
+        return body
+    try:
+        data = strict_loads(body)
+    except ValueError:
+        return body
+    model = data.get("model") if isinstance(data, dict) else None
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(model, str) or not isinstance(messages, list):
+        return body
+    gemini, changed = "gemini" in model.lower(), False
+    for message in messages:
+        calls = message.get("tool_calls") if isinstance(message, dict) and message.get("role") == "assistant" else None
+        for call in calls if isinstance(calls, list) else []:
+            if not isinstance(call, dict) or "extra_content" in call or not isinstance(call.get("id"), str):
+                continue
+            signature = store.get(model[:200], call["id"])
+            if signature is None and gemini and "__thought__" not in call["id"]:
+                signature = SKIP_SIGNATURE
+            if signature is not None:
+                call["extra_content"] = {"google": {"thought_signature": signature}}
+                changed = True
+    if not changed:
+        return body
+    try:
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(data).encode("ascii")
+
+
 class UsageTap:
     """Observa os pedaços da resposta DEPOIS de repassados (nunca segura nem altera nada) e acha o usage.
     JSON: guarda uma cópia (até JSON_LIMIT) e lê no fim. SSE: processa linha a linha e só olha as `data:` com usage
-    (Chat Completions: chunk com usage; Responses: response.completed; Messages: message_start + message_delta)."""
+    (Chat Completions: chunk com usage; Responses: response.completed; Messages: message_start + message_delta) ou com
+    assinatura de pensamento. Com `signatures`, aprende dessas respostas de Chat Completions os pares (`asked_model`, id da
+    chamada) -> assinatura; erro ao aprender só desliga o aprendizado."""
 
-    def __init__(self, content_type: str):
+    def __init__(self, content_type: str, signatures: SignatureStore | None = None, asked_model: str = ""):
         content_type = (content_type or "").lower()
         self.kind = "sse" if "event-stream" in content_type else "json" if "json" in content_type else None
         self.body, self.partial, self.usage, self.model, self.broken = bytearray(), b"", None, "", False
+        self.signatures, self.asked_model = signatures, asked_model
 
     def feed(self, chunk: bytes) -> None:
         if self.broken or not self.kind:
@@ -132,10 +222,22 @@ class UsageTap:
             if len(self.partial) > LINE_LIMIT:
                 self.partial = b""
             for line in lines:
-                if line.startswith(b"data:") and b"usage" in line:
-                    self.event(line[5:].strip())
+                self.line(line)
         except Exception:  # observador nunca derruba a resposta
             self.broken = True
+
+    def line(self, line: bytes) -> None:
+        learning = self.signatures is not None and b"thought_signature" in line
+        if line.startswith(b"data:") and (b"usage" in line or learning):
+            self.event(line[5:].strip())
+
+    def learn(self, data) -> None:
+        if self.signatures is None:
+            return
+        try:
+            learn_signatures(self.asked_model, data, self.signatures)
+        except Exception:  # o aprendizado nunca atrapalha o uso nem a resposta
+            self.signatures = None
 
     def event(self, raw: bytes) -> None:
         try:
@@ -144,6 +246,7 @@ class UsageTap:
             return
         if not isinstance(data, dict):
             return
+        self.learn(data)
         kind = data.get("type")
         if kind == "message_start" and isinstance(data.get("message"), dict):
             self.merge(data["message"].get("usage"), data["message"].get("model"))
@@ -171,9 +274,10 @@ class UsageTap:
             if self.kind == "json" and not self.broken and self.body:
                 data = strict_loads(bytes(self.body))
                 if isinstance(data, dict):
+                    self.learn(data)
                     self.merge(data.get("usage") or (data.get("response") or {}).get("usage"), data.get("model"))
-            elif self.kind == "sse" and self.partial.startswith(b"data:") and b"usage" in self.partial:
-                self.event(self.partial[5:].strip())
+            elif self.kind == "sse":
+                self.line(self.partial)
         except Exception:
             return None
         return self.usage
@@ -634,7 +738,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(502, str(error))
         if protocol not in gateway.protocols:
             return self.error(400, f"A conexão {gateway.name} não serve {protocol}. Escolha outro modelo ou conexão.")
-        body = ask_stream_usage(protocol, drop_top_p(protocol, body))
+        body = restore_signatures(protocol, ask_stream_usage(protocol, drop_top_p(protocol, body)),
+                                  self.server.signatures)
         connection = None
         status = 0
         tap = None
@@ -675,7 +780,8 @@ class Handler(BaseHTTPRequestHandler):
             with client_side():
                 self.end_headers()
             if 200 <= status < 300 and not path.endswith("/count_tokens"):
-                tap = UsageTap(response.getheader("Content-Type") or "")
+                learning = self.server.signatures if protocol == "chat_completions" and model else None
+                tap = UsageTap(response.getheader("Content-Type") or "", learning, model)
             chunk = head or response.read1(65536)
             while chunk:
                 with client_side():
@@ -776,6 +882,7 @@ class EndpointServer(ThreadingHTTPServer):
         self.requests, self.started, self.last = 0, time.time(), time.monotonic()
         self._log_lock = threading.Lock()
         self._usage_lock = threading.Lock()
+        self.signatures = SignatureStore()
         self.usage_file = usage_file_of(upstream.home)
 
     def touch(self):

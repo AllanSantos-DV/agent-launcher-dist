@@ -305,6 +305,11 @@ class Harness:
     def dry_run_extra(self, plan) -> dict:
         return {}
 
+    def account_state(self) -> tuple[bool, str] | None:
+        """(conta conectada?, frase) do destino que tem login próprio; None para o que não tem ou ainda não está instalado.
+        Roda o CLI (pode levar segundos): só quem mostra o estado da conta o chama."""
+        return None
+
 
 def node_script(path: Path, package: str) -> list[str] | None:
     """Pacote npm (shim .cmd/.ps1): roda o .js com o node, nunca por cmd /c."""
