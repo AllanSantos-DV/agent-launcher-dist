@@ -28,6 +28,11 @@ CHOICES = {"theme": ("light", "dark", "system"), "accent": ("green", "blue", "pu
 # Teto de gasto do mês: número opcional nas preferências do perfil. Fora de PREFERENCES e CHOICES, uma versão que não o
 # conhece o preserva sem recusar o arquivo; ausente ou ilegível vale como desligado.
 LIMIT_KEY = "monthly_limit"
+# Regra de provedor do perfil: texto opcional nas preferências, preservado como o teto por uma versão que não o conhece.
+# Os modelos da conexão têm de começar com ele; o host do Copilot tem catálogo próprio e fica de fora.
+MODEL_RULE_KEY = "required_model_prefix"
+MODEL_RULE_EXEMPT = frozenset({"copilot"})
+MODEL_PREFIX_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+\-]{0,59}")
 BACKUP_DAYS = 30
 DEFAULT_HOME = Path.home() / ".agent-launcher"
 # Destinos novos (Copilot CLI, VS Code, Copilot app) guardam a última escolha em selections.json: o config.json
@@ -50,6 +55,11 @@ def quota_message(text: str, secrets: list[str]) -> str:
 def valid_limit(value) -> bool:
     """True para um número finito maior que zero (bool não conta como número)."""
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def valid_model_prefix(value) -> bool:
+    """True para um texto de 1 a 60 caracteres, sem espaço, que pode abrir o id de um modelo."""
+    return isinstance(value, str) and MODEL_PREFIX_PATTERN.fullmatch(value) is not None
 
 
 def secret_values(module, options: dict) -> list[str]:
@@ -108,7 +118,8 @@ class Store:
                 self.data["preferences"].update({key: value for key, value in newer.items()
                                                  if isinstance(key, str) and (type(value) is bool or (
                                                      key in CHOICES and isinstance(value, str)) or (
-                                                     key == LIMIT_KEY and valid_limit(value)))})
+                                                     key == LIMIT_KEY and valid_limit(value)) or (
+                                                     key == MODEL_RULE_KEY and valid_model_prefix(value)))})
             atomic_json(self.path, self.data)
             self._prune_backups("invalid-config-*.json")
             self.recovered = (f"Configuração inválida ({error}); restaurada a cópia {copy.name} com as preferências "
@@ -458,6 +469,9 @@ class Store:
         return model if isinstance(model, str) else ""
 
     def remember(self, project: dict, connection: dict, cli: str, model: str) -> None:
+        """Grava a última escolha do projeto; com a regra de provedor ligada, recusa o modelo de outro provedor antes de
+        gravar qualquer coisa."""
+        self.check_model(connection, model)
         if cli in CLIS:
             project["last_cli"] = cli
             project["models"].setdefault(connection["id"], {})[cli] = model
@@ -743,6 +757,32 @@ class Store:
         else:
             raise LauncherError(f"Limite mensal inválido: {value!r}. Use um valor maior que zero.")
         self.save()
+
+    def required_model_prefix(self) -> str | None:
+        """Prefixo de provedor que os modelos deste perfil têm de ter; None quando não há regra (valor inválido no
+        arquivo, vindo de outra versão, vale como sem regra)."""
+        value = self.data["preferences"].get(MODEL_RULE_KEY)
+        return value if valid_model_prefix(value) else None
+
+    def set_required_model_prefix(self, value: str | None) -> None:
+        """Liga a regra de provedor do perfil com `value` (por exemplo "foundry."); None a desliga e tira o campo do
+        config.json."""
+        if value is None:
+            self.data["preferences"].pop(MODEL_RULE_KEY, None)
+        elif valid_model_prefix(value):
+            self.data["preferences"][MODEL_RULE_KEY] = value
+        else:
+            raise LauncherError(f"Prefixo de provedor inválido: {value!r}. Use de 1 a 60 caracteres, sem espaço (ex.: foundry.).")
+        self.save()
+
+    def check_model(self, connection: dict, model: str) -> None:
+        """Com a regra de provedor ligada, recusa o modelo que não começa com o prefixo do perfil. A conexão do Copilot
+        (outro host) não entra na regra."""
+        prefix = self.required_model_prefix()
+        if prefix is None or connection.get("connector") in MODEL_RULE_EXEMPT or model.startswith(prefix):
+            return
+        raise LauncherError(f"Este perfil só aceita modelos do provedor {prefix!r}: o modelo {model} da conexão "
+                            f"{connection['name']} é de outro provedor. Escolha um modelo que comece com {prefix}")
 
     def choice(self, key: str) -> str:
         """Escolha de texto da interface (tema, cor de destaque). Valor que esta versão não conhece, vindo de uma

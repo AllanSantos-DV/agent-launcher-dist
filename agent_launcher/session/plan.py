@@ -125,6 +125,9 @@ def build_plan(gateway, cli: str, directory: str, model: str, resume: bool = Fal
         if not (resume and conversation):
             raise LauncherError("--fork pede --resume e --conversation ID: a cópia sai de uma conversa escolhida.")
     model = validate_model(model)
+    store = getattr(gateway, "store", None)
+    if store is not None:
+        store.check_model(gateway.connection, model)
     catalog = catalog or gateway.empty_catalog()
     listed = catalog.find(model)
     selected = listed or ModelInfo(base_model(model))

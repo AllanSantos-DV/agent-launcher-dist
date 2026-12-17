@@ -1201,6 +1201,17 @@ def usage_blocks_command(store, options) -> int:
     return 0
 
 
+def model_rule_command(store, options) -> int:
+    """`launcher model-rule [--prefix PREFIXO|off]`: mostra a regra de provedor do perfil e, com `--prefix`, a liga ou
+    desliga antes de mostrar."""
+    if options.prefix is not None:
+        store.set_required_model_prefix(None if options.prefix.casefold() == "off" else options.prefix)
+    prefix = store.required_model_prefix()
+    print("Regra de provedor desligada." if prefix is None
+          else f"Regra de provedor: os modelos têm de começar com {prefix}")
+    return 0
+
+
 def usage_command(store, options) -> int:
     """`launcher usage [--month AAAA-MM] [--all] [--tsv]`: estimativa local de uso do perfil (ou de todos), em JSON ou
     no texto separado por tabulação que o "Copiar relatório" da interface copia. Com o teto mensal ligado, o JSON do
@@ -1541,6 +1552,11 @@ def parser() -> argparse.ArgumentParser:
     usage_parser.add_argument("--limit", metavar="VALOR|off",
                               help="teto de gasto do mês deste perfil, na moeda do relatório (100 ou 100,50); off desliga. "
                                    "A janela avisa a 80%% e a 100%% e nada é bloqueado")
+    rule = commands.add_parser("model-rule", help="Regra de provedor do perfil: mostra, liga ou desliga o prefixo que os "
+                                                  "modelos têm de ter (a conexão do Copilot fica de fora)")
+    rule.add_argument("--prefix", metavar="PREFIXO|off",
+                      help="liga a regra com o prefixo (ex.: foundry.): salvar ou abrir sessão com modelo de outro "
+                           "provedor é recusado; off desliga")
     state = commands.add_parser("status", help="Retrato único em JSON: CLIs, conexões (cota), endpoint, sessões abertas, "
                                                "projetos e uso do mês; sem chaves")
     state.add_argument("--month", metavar="AAAA-MM", help="Mês do uso (padrão: o atual)")
@@ -1693,6 +1709,8 @@ def main(arguments: list[str] | None = None) -> int:
             return endpoint_command(store, options)
         if options.action == "usage":
             return usage_command(store, options)
+        if options.action == "model-rule":
+            return model_rule_command(store, options)
         if options.action == "status":
             return status_command(store, options)
         if options.action == "worktrees":

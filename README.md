@@ -769,6 +769,7 @@ launcher usage --days 7   # tokens e custo de cada um dos 7 últimos dias (1 a 3
 launcher usage --blocks   # blocos de 5 h de uso dos últimos 8 dias, do mais recente para trás, com o tempo restante do ativo (custo = equivalente de API; hora local; --tsv em tabela, --active só o ativo)
 launcher usage --by-source --connection Central --month 2026-11 --tsv   # custo do mês por fonte, como o conector informa (JSON sem --tsv); só em conector com a rota costs
 launcher usage --limit 100,50    # teto de gasto do mês deste perfil (US$); off desliga; a janela só avisa a 80% e 100%
+launcher model-rule --prefix foundry.   # regra de provedor do perfil: salvar ou abrir sessão com modelo que não começa com o prefixo é recusado (a conexão do Copilot fica de fora); off desliga; sem --prefix mostra a regra (`preferences.required_model_prefix` no `config.json`; sem o campo, não há regra)
 launcher status --usage        # o mesmo JSON; cada `activity` ganha context_tokens, cost_usd, window_warning e usage_reason (null com o motivo quando não se sabe), ver abaixo
 launcher status                # um JSON: CLIs, conexões (cota), endpoint, sessões abertas (cada uma com `activity`: `state` working|idle|unknown e `last_activity`, ver abaixo), projetos e uso do mês; sem chaves
 launcher completion powershell >> $PROFILE   # Tab completa comandos, opções, CLIs, projetos e conexões no PowerShell
