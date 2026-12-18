@@ -100,6 +100,18 @@ def projects_json(store: Store) -> str:
                       ensure_ascii=False, indent=2)
 
 
+PROJECTS_HEADER = ("Nome", "Pasta", "Fixado", "Pasta existe")
+
+
+def projects_tsv(store: Store, projects: list[dict] | None = None) -> str:
+    """A lista de projetos separada por tabulação, como o "Copiar lista de projetos" da janela a copia: colada numa planilha,
+    cada valor cai na sua coluna. `projects` (da lista de `store`, já filtrada) omitido é a lista toda, na ordem da interface."""
+    pinned = store.pinned_ids()
+    rows = [(project["name"], project["path"], "sim" if project["id"] in pinned else "não",
+             "sim" if Path(project["path"]).is_dir() else "não") for project in (store.projects if projects is None else projects)]
+    return "\n".join("\t".join(row) for row in [PROJECTS_HEADER, *rows])
+
+
 def open_project_command(store: Store, options) -> None:
     """`launcher projects open REF --folder|--vscode`: a pasta do projeto no Explorer ou no VS Code do usuário (o perfil
     dele), como o menu do projeto na interface; nenhum console aparece."""
@@ -1421,7 +1433,10 @@ def parser() -> argparse.ArgumentParser:
     edit.add_argument("--unpin", action="store_true", help="Tirar o projeto do topo da lista")
     remove = actions.add_parser("remove", help="Remover cadastro, sem excluir a pasta")
     remove.add_argument("reference", help="Nome, ID ou caminho")
-    actions.add_parser("list", help="Listar os projetos (JSON)")
+    listing = actions.add_parser("list", help="Listar os projetos (JSON)")
+    listing.add_argument("--tsv", action="store_true",
+                         help="Em vez do JSON, o texto separado por tabulação que 'Copiar lista de projetos' da janela copia: "
+                              "nome, pasta, fixado e pasta existe")
     restore = actions.add_parser("restore", help="Devolver projetos removidos a partir de uma cópia diária")
     restore.add_argument("--date", metavar="AAAA-MM-DD", help="Cópia daquele dia; omitido usa a mais recente com projetos a devolver")
     legacy = actions.add_parser("import", help="Importar nomes e caminhos de outro config.json")
@@ -1810,7 +1825,7 @@ def main(arguments: list[str] | None = None) -> int:
             elif options.project_action == "discover":
                 discover_projects_command(store, options)
             elif options.project_action == "list":
-                print(projects_json(store))
+                print(projects_tsv(store) if options.tsv else projects_json(store))
             elif options.project_action == "restore":
                 for project in store.restore_removed(options.date):
                     print(f"Projeto restaurado: {project['name']}\n{project['path']}")

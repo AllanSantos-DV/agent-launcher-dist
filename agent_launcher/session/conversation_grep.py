@@ -33,28 +33,37 @@ def _parts(content, kind: str) -> list[str]:
             if isinstance(part, dict) and part.get("type") == kind and isinstance(part.get("text"), str)]
 
 
-def message_texts(cli: str, entry) -> list[str]:
-    """Os textos de mensagem (usuário e assistente) de uma linha do transcript do `cli`; [] nas demais."""
+def message_parts(cli: str, entry) -> list[tuple[str, str]]:
+    """Os pares (papel, texto) de mensagem, "user" ou "assistant", de uma linha do transcript do `cli`; [] nas demais."""
     if not isinstance(entry, dict):
         return []
     kind = entry.get("type")
     if cli == "claude":
         if kind == "user":
-            return [found] if (found := _user_text(entry)) else []
+            return [("user", found)] if (found := _user_text(entry)) else []
         message = entry.get("message")
-        return _parts(message.get("content"), "text") if kind == "assistant" and isinstance(message, dict) else []
+        if kind == "assistant" and isinstance(message, dict):
+            return [("assistant", part) for part in _parts(message.get("content"), "text")]
+        return []
     if cli == "codex":
         payload = entry.get("payload")
         if kind != "response_item" or not isinstance(payload, dict) or payload.get("type") != "message":
             return []
         if payload.get("role") == "user":
-            return [found] if (found := _codex_user_text(entry)) else []
-        return _parts(payload.get("content"), "output_text") if payload.get("role") == "assistant" else []
+            return [("user", found)] if (found := _codex_user_text(entry)) else []
+        if payload.get("role") == "assistant":
+            return [("assistant", part) for part in _parts(payload.get("content"), "output_text")]
+        return []
     if cli == "copilot":
         data = entry.get("data")
         if kind in ("user.message", "assistant.message") and isinstance(data, dict) and isinstance(data.get("content"), str):
-            return [data["content"]]
+            return [(kind.split(".")[0], data["content"])]
     return []
+
+
+def message_texts(cli: str, entry) -> list[str]:
+    """Os textos de mensagem (usuário e assistente) de uma linha do transcript do `cli`; [] nas demais."""
+    return [text for _role, text in message_parts(cli, entry)]
 
 
 def _drain(stream, deadline: float) -> int:

@@ -17,6 +17,7 @@ WARN_FRACTION = 0.9
 class ConversationUsage:
     cost: float | None = None      # US$ estimados; None quando falta preço de algum modelo usado ou o transcript
     context: int | None = None     # tokens do último pedido (o que a retomada carrega); None quando desconhecido
+    models: tuple[str, ...] = ()   # modelos usados, em ordem alfabética; vazio quando desconhecidos (sem transcript ou sem uso)
 
 
 def transcript(cli: str, conversation_id: str) -> Path | None:
@@ -44,6 +45,10 @@ def _cost(result: dict, tables: dict) -> float | None:
     return total
 
 
+def _models(result: dict) -> tuple[str, ...]:
+    return tuple(sorted({model for models in (result.get("months") or {}).values() for model in models}))
+
+
 def conversation_usage(home: Path, cli: str, conversation_id: str, tables: dict | None = None,
                        cache: usage.FileCache | None = None) -> ConversationUsage:
     """Custo e contexto de uma conversa. tables e cache evitam reler o catálogo e o transcript em cada linha da lista."""
@@ -52,7 +57,8 @@ def conversation_usage(home: Path, cli: str, conversation_id: str, tables: dict 
         return ConversationUsage()
     tables = usage.price_table(home) if tables is None else tables
     result = (cache or usage.FileCache(home)).get(path, READERS[cli])
-    return ConversationUsage(_cost(result, tables) if result.get("months") else None, result.get("context") or None)
+    return ConversationUsage(_cost(result, tables) if result.get("months") else None, result.get("context") or None,
+                             _models(result))
 
 
 def window_warning(context: int | None, record: ModelInfo | None, verified: bool) -> str | None:

@@ -44,7 +44,7 @@ from agent_launcher.ui import theme as theme_module
 from agent_launcher.ui.background import BackgroundTask, ProgressSignals, deliver, run_task
 from agent_launcher.ui.connections import ConnectionsDialog, quota_warning, split_cleanup
 from agent_launcher.ui.instructions import InstructionsDialog, release_notes_available
-from agent_launcher.ui.text import conversation_usages, label_of
+from agent_launcher.ui.text import conversation_usages, label_of, projects_tsv
 from agent_launcher.ui.theme import (
     ACCENT_NAMES, DANGER, GREEN, INFO, MENU_SELECTED, MUTED, THEME_NAMES, WARN, CappedScroll, CardGrid, CliButton, DangerMenu, ElidedLabel,
     FlowRow, InfoStrip, NoticeStrip, ReadableCombo, RowsTable, StatusLine, bind_icon, bind_style, icon, label, plural, save_text_file, tone, tone_item,
@@ -112,6 +112,8 @@ MEDIA_COLUMNS = (("vision", "Visão", "vision"), ("audio_input", "Áudio", "audi
 UNKNOWN_MEDIA = "o conector não informou"
 SOURCE_COLUMN_WIDTH = 136
 ALL_SOURCES = "Todas as fontes"
+ALL_MODELS = "Todos os modelos"
+NO_PREVIEW = "sem prévia"
 MEDIA_FILTERS = (("Todas as entradas", None),) + tuple((f"Com {title.lower()}", field) for field, title, _symbol in MEDIA_COLUMNS)
 
 
@@ -548,18 +550,35 @@ class ContentSearchTask(BackgroundTask):
         return ({item.id for item in matched}, notes), ""
 
 
+class ConversationTailTask(BackgroundTask):
+    """Leitura do fim do transcript de uma conversa (session/conversation_tail.py) fora da thread da interface. O módulo só
+    entra na memória quando a prévia é pedida."""
+
+    def __init__(self, cli: str, conversation_id: str):
+        super().__init__()
+        self.cli, self.conversation_id = cli, conversation_id
+
+    def outcome(self):
+        from agent_launcher.session.conversation_tail import preview_text
+        return preview_text(self.cli, self.conversation_id), ""
+
+
 class ConversationsDialog(placement.GrowingDialog):
-    """Conversas do CLI nesta pasta (as deste perfil, se a pasta é compartilhada): filtro por texto, cópia da lista
-    como está filtrada, cópia do comando que retoma a conversa selecionada fora do launcher, para cmd ou para PowerShell
-    (command_for: ID da conversa e shell -> texto), duplo clique ou Retomar. A coluna Título abre com largura para
-    TITLE_CHARS caracteres e a mensagem de cópia tem altura reservada: ela não encolhe a tabela, a janela cresce."""
+    """Conversas do CLI nesta pasta (as deste perfil, se a pasta é compartilhada): filtro por texto e por modelo, prévia do
+    fim da conversa selecionada, cópia da lista como está filtrada, cópia do comando que retoma a conversa selecionada
+    fora do launcher, para cmd ou para PowerShell (command_for: ID da conversa e shell -> texto), duplo clique ou Retomar.
+    "Usar o modelo da conversa" entrega à tela principal os modelos da conversa selecionada (use_model: modelos e ID da
+    conversa -> mensagem, ou LauncherError que a janela mostra); sem clicar, a retomada usa o modelo escolhido na tela.
+    A coluna Título abre com largura para TITLE_CHARS caracteres e a mensagem de cópia tem altura reservada: ela não
+    encolhe a tabela, a janela cresce."""
 
     TITLE_COLUMN = 2
     TITLE_CHARS = 40
+    PREVIEW_HEIGHT = 96
 
     def __init__(self, conversations: list, parent=None, cli_label: str = "", usages: dict | None = None,
                  record=None, verified: bool = False, command_for=None, branch: str | None = None,
-                 can_fork: bool = False):
+                 can_fork: bool = False, use_model=None):
         super().__init__(parent, QSize(720, 420))
         self.setWindowTitle(f"Conversas do {cli_label}" if cli_label else "Escolher conversa")
         layout = self.body_layout
@@ -569,8 +588,25 @@ class ConversationsDialog(placement.GrowingDialog):
         self.filter.setClearButtonEnabled(True)
         self.filter.setAccessibleName("Filtrar conversas")
         self.filter.textChanged.connect(self.apply_filter)
-        layout.addWidget(self.filter)
+        usages = usages or {}
+        self.model_filter = ReadableCombo()
+        self.model_filter.setAccessibleName("Filtrar conversas por modelo")
+        self.model_filter.setToolTip("Mostra só as conversas que usaram o modelo escolhido. A conversa sem transcript legível "
+                                     "tem modelo desconhecido e só aparece em Todos os modelos.")
+        self.model_filter.addItem(ALL_MODELS, None)
+        known = sorted({model for found in usages.values() for model in getattr(found, "models", ())})
+        for model in known:
+            self.model_filter.addItem(model, model)
+        self.model_filter.setEnabled(bool(known))
+        self.model_filter.fit_to_items()
+        self.model_filter.currentIndexChanged.connect(lambda _index: self.apply_filter(self.filter.text()))
+        self.models_of = {identifier: tuple(getattr(found, "models", ())) for identifier, found in usages.items()}
+        filters = QHBoxLayout()
+        filters.addWidget(self.filter, 1)
+        filters.addWidget(self.model_filter)
+        layout.addLayout(filters)
         self.conversations = conversations
+        self.by_id = {conversation.id: conversation for conversation in conversations}
         self.content_ids: set[str] = set()
         self.content_query: str | None = None
         self.content_task = None
@@ -588,7 +624,6 @@ class ConversationsDialog(placement.GrowingDialog):
         self.content_check.toggled.connect(self.search_content)
         self.filter.installEventFilter(self)
         layout.addWidget(self.content_check)
-        usages = usages or {}
         self.table = RowsTable(len(conversations), len(CONVERSATIONS_HEADER))
         self.table.setHorizontalHeaderLabels(list(CONVERSATIONS_HEADER))
         self.table.setAccessibleName("Conversas")
@@ -624,6 +659,14 @@ class ConversationsDialog(placement.GrowingDialog):
             self.table.selectRow(0)
         self.table.cellDoubleClicked.connect(lambda *_args: self.accept())
         layout.addWidget(self.table, 1)
+        layout.addWidget(label("Fim da conversa selecionada", "muted"))
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setAccessibleName("Prévia do fim da conversa")
+        self.preview.setMinimumHeight(self.PREVIEW_HEIGHT)
+        layout.addWidget(self.preview)
+        self.previews: dict[str, str] = {}
+        self.preview_task = None
         actions = QHBoxLayout()
         self.copy_button = QPushButton("Copiar lista")
         self.copy_button.setToolTip("Copia a lista como está filtrada, separada por tabulação, para colar numa planilha")
@@ -658,14 +701,27 @@ class ConversationsDialog(placement.GrowingDialog):
                                           "A chave não vai junto.")
         self.powershell_button.setEnabled(bool(conversations) and command_for is not None)
         self.powershell_button.clicked.connect(lambda: self.copy_command("powershell"))
+        self.use_model = use_model
+        self.model_button = QPushButton("Usar o modelo da conversa")
+        self.model_button.setToolTip("Escolhe, na lista de modelos da tela principal, o modelo que a conversa selecionada usava. "
+                                     "Só age ao clicar: sem clicar, a retomada usa o modelo escolhido na tela.")
+        self.model_button.clicked.connect(self.use_conversation_model)
         self.copied = StatusLine(lines=2)
         copies = QHBoxLayout()
         copies.addWidget(self.command_button)
         copies.addWidget(self.powershell_button)
         copies.addStretch()
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_button)
+        model_row.addStretch()
+        self.footer_layout.addLayout(model_row)
         self.footer_layout.addLayout(copies)
         self.footer_layout.addWidget(self.copied)
         self.footer_layout.addLayout(actions)
+        self.table.itemSelectionChanged.connect(self.load_preview)
+        self.table.itemSelectionChanged.connect(self.update_model_button)
+        self.load_preview()
+        self.update_model_button()
 
     def content_floor(self) -> QSize:
         """O piso de largura mais o que a tabela precisa para a coluna Título ter TITLE_CHARS caracteres ao lado das outras
@@ -682,14 +738,17 @@ class ConversationsDialog(placement.GrowingDialog):
         return [row for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)]
 
     def apply_filter(self, text: str) -> None:
-        """Esconde as conversas sem o texto na data, no CLI ou no título; a seleção vai para uma que continua à vista."""
+        """Esconde as conversas sem o texto na data, no CLI ou no título, as de outro ramo (com a caixa marcada) e as que não
+        usaram o modelo escolhido; a seleção vai para uma que continua à vista."""
         query = text.strip().casefold()
         content = self.content_ids if self.content_check.isChecked() and self.content_query == query else set()
+        model = self.model_filter.currentData()
         for row in range(self.table.rowCount()):
             haystack = " ".join(self.table.item(row, column).text() for column in range(3)).casefold()
             identifier = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
             other_branch = self.branch_check.isChecked() and self.branch_of.get(identifier) != self.branch
-            self.table.setRowHidden(row, other_branch or (query not in haystack and identifier not in content))
+            other_model = model is not None and model not in self.models_of.get(identifier, ())
+            self.table.setRowHidden(row, other_branch or other_model or (query not in haystack and identifier not in content))
         shown = self.visible_rows()
         selected = self.table.selectionModel().selectedRows()
         if not shown:
@@ -701,7 +760,44 @@ class ConversationsDialog(placement.GrowingDialog):
         self.copy_button.setEnabled(bool(shown))
         self.command_button.setEnabled(bool(shown) and self.command_for is not None)
         self.powershell_button.setEnabled(bool(shown) and self.command_for is not None)
+        self.update_model_button()
         self.copied.setText("")
+
+    def update_model_button(self) -> None:
+        """Habilita "Usar o modelo da conversa" só com uma conversa selecionada que tenha modelo conhecido."""
+        identifier = self.selected()
+        self.model_button.setEnabled(self.use_model is not None and bool(identifier and self.models_of.get(identifier)))
+
+    def use_conversation_model(self) -> None:
+        """Entrega à tela principal os modelos da conversa selecionada e mostra a mensagem dela ou o motivo da recusa."""
+        identifier = self.selected()
+        if not identifier or self.use_model is None:
+            return
+        try:
+            self.copied.setText(self.use_model(self.models_of.get(identifier, ()), identifier))
+        except LauncherError as error:
+            self.copied.setText(str(error))
+
+    def load_preview(self) -> None:
+        """Mostra o fim da conversa selecionada: o que já foi lido vem da memória; o resto é lido em segundo plano e uma
+        resposta de seleção anterior que chega depois é descartada."""
+        identifier = self.selected()
+        self.preview_task = None
+        if identifier is None:
+            self.preview.clear()
+        elif identifier in self.previews:
+            self.preview.setPlainText(self.previews[identifier])
+        else:
+            self.preview.setPlainText("Lendo o fim da conversa…")
+            task = self.preview_task = ConversationTailTask(self.by_id[identifier].cli, identifier)
+            run_task(task, lambda result, text="": task is self.preview_task and self.show_preview(identifier, result))
+
+    def show_preview(self, identifier: str, result) -> None:
+        if isinstance(result, Exception):
+            self.preview.setPlainText(f"Não foi possível ler a prévia: {result}")
+            return
+        self.previews[identifier] = result or NO_PREVIEW
+        self.preview.setPlainText(self.previews[identifier])
 
     def eventFilter(self, watched, event) -> bool:
         """Com a caixa de busca no texto marcada, o Enter do filtro busca em vez de acionar o Retomar (o botão padrão); com
@@ -3124,7 +3220,8 @@ class LauncherWindow(QMainWindow):
         dialog = ConversationsDialog(found, self, registry.get(self.cli).LABEL, conversation_usages(self.store.home, found),
                                      self.selected_model, bool(self.catalog and self.catalog.verified),
                                      command_for=self.resume_command_for, branch=self.project_branch(),
-                                     can_fork="fork" in registry.get(self.cli).CAPABILITIES)
+                                     can_fork="fork" in registry.get(self.cli).CAPABILITIES,
+                                     use_model=self.use_conversation_model)
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected():
             self.launch_session(True, conversation=dialog.selected(), fork=dialog.fork)
 
@@ -3178,14 +3275,54 @@ class LauncherWindow(QMainWindow):
         return resume_command(self.store.home, self.gateway, self.project["path"], self.cli, self.selected_model.id,
                               self.catalog, conversation, shell)
 
-    def warn_resume_window(self, conversation: str | None):
-        """Avisa quando a conversa que será retomada já enche a janela do modelo escolhido."""
+    def use_conversation_model(self, models: tuple[str, ...], conversation: str) -> str:
+        """Escolhe no seletor de modelos o primeiro de `models` (os da conversa) que a conexão tem para este CLI e que a regra
+        de provedor do perfil aceita; devolve a mensagem de quem escolheu, com o aviso de janela quando a conversa não cabe.
+        Nenhum servir: LauncherError com o motivo de cada um e nada muda na tela."""
+        if not (self.gateway and self.catalog):
+            raise LauncherError("Escolha a conexão e espere o catálogo de modelos para usar o modelo da conversa.")
+        reasons = []
+        for name in models:
+            record = self.catalog.find(name)
+            if record is None or not self.catalog.allows(record, self.cli):
+                reasons.append(f"O modelo {name} da conversa não está no catálogo da conexão {self.gateway.name} "
+                               f"para o {registry.get(self.cli).LABEL}.")
+                continue
+            try:
+                self.store.check_model(self.gateway.connection, record.id)
+            except LauncherError as error:
+                reasons.append(str(error))
+                continue
+            self.show_model(record)
+            warning = self.warn_resume_window(conversation)
+            return f"Modelo da conversa escolhido: {record.id}." + (f" {warning}" if warning else "")
+        raise LauncherError(" ".join(reasons) + " Nada foi trocado: o modelo escolhido na tela continua o mesmo."
+                            if reasons else "A conversa não tem modelo conhecido.")
+
+    def show_model(self, record) -> None:
+        """Seleciona `record` na tabela de modelos; se a busca ou um filtro o esconde, limpa a busca e os filtros."""
+        if record not in self.records:
+            self.model_search.blockSignals(True)
+            self.model_search.clear()
+            self.model_search.blockSignals(False)
+            for combo in (self.provider_filter, self.source_filter, self.media_filter):
+                combo.blockSignals(True)
+                combo.setCurrentIndex(0)
+                combo.blockSignals(False)
+            self.selected_model = record
+            self.populate_models()
+        self.model_table.selectRow(self.records.index(record))
+        self.select_model()
+
+    def warn_resume_window(self, conversation: str | None) -> str | None:
+        """Avisa quando a conversa que será retomada já enche a janela do modelo escolhido; devolve o aviso, se houve."""
         warning = resume_window_warning(self.store.home, self.conversation_list(), conversation, self.selected_model,
                                         bool(self.catalog and self.catalog.verified))
         if warning:
             self.show_warning(warning, origin="janela")
         else:
             self.clear_error("janela")
+        return warning
 
     @Slot()
     def refresh_catalog(self, force=False):
@@ -3664,11 +3801,22 @@ class LauncherWindow(QMainWindow):
         menu.addAction("Editar…" if context else "Editar projeto…", self.edit_project)
         if context and self.project:
             menu.addAction("Copiar caminho", lambda: QApplication.clipboard().setText(self.project["path"]))
+            menu.addAction("Copiar ID", lambda: QApplication.clipboard().setText(self.project["id"]))
+            menu.addAction("Copiar lista de projetos", self.copy_projects)
         if context and self.project:
             menu.addAction("Desafixar" if self.store.is_pinned(self.project) else "Fixar no topo", self.toggle_pinned)
         if context and self.project and registry.get(self.cli).KIND == "terminal":
             menu.addAction("Nova sessão em worktree…", self.open_in_worktree).setEnabled(self.launch_button.isEnabled())
         menu.add_danger_action("Remover do launcher…", self.remove_project)
+
+    def copy_projects(self) -> None:
+        """Copia, separados por tabulação, os projetos que a lista mostra agora (a busca de projetos filtra), na ordem dela."""
+        shown = {self.project_list.item(index).data(Qt.ItemDataRole.UserRole) for index in range(self.project_list.count())
+                 if not self.project_list.item(index).isHidden()}
+        projects = [project for project in self.store.projects if project["id"] in shown]
+        QApplication.clipboard().setText(projects_tsv(self.store, projects))
+        self.confirm_copy(f"{plural(len(projects), 'projeto copiado', 'projetos copiados')}: cole numa planilha, "
+                          "cada valor vai para a sua coluna.")
 
     def open_in_worktree(self) -> None:
         """Item "Nova sessão em worktree…" do menu do projeto: pede o nome, digitado ou escolhido entre os worktrees que o

@@ -29,9 +29,10 @@ CHOICES = {"theme": ("light", "dark", "system"), "accent": ("green", "blue", "pu
 # conhece o preserva sem recusar o arquivo; ausente ou ilegível vale como desligado.
 LIMIT_KEY = "monthly_limit"
 # Regra de provedor do perfil: texto opcional nas preferências, preservado como o teto por uma versão que não o conhece.
-# Os modelos da conexão têm de começar com ele; o host do Copilot tem catálogo próprio e fica de fora.
+# Os modelos das conexões de gateway têm de começar com ele; ficam de fora o host do Copilot (catálogo próprio) e o
+# Antigravity (entra com a conta Google e não gasta o orçamento do gateway).
 MODEL_RULE_KEY = "required_model_prefix"
-MODEL_RULE_EXEMPT = frozenset({"copilot"})
+MODEL_RULE_EXEMPT = frozenset({"copilot", "antigravity"})
 MODEL_PREFIX_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+\-]{0,59}")
 BACKUP_DAYS = 30
 DEFAULT_HOME = Path.home() / ".agent-launcher"
@@ -776,8 +777,8 @@ class Store:
         self.save()
 
     def check_model(self, connection: dict, model: str) -> None:
-        """Com a regra de provedor ligada, recusa o modelo que não começa com o prefixo do perfil. A conexão do Copilot
-        (outro host) não entra na regra."""
+        """Com a regra de provedor ligada, recusa o modelo que não começa com o prefixo do perfil. As conexões do Copilot
+        (outro host) e do Antigravity (conta Google) não entram na regra."""
         prefix = self.required_model_prefix()
         if prefix is None or connection.get("connector") in MODEL_RULE_EXEMPT or model.startswith(prefix):
             return
