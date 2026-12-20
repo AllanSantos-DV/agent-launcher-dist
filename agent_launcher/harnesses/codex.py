@@ -252,6 +252,18 @@ class Codex(Harness):
             options.update(check_for_update_on_startup=False, approval_policy="never", sandbox_mode="danger-full-access")
         for key, value in options.items():
             command += ["-c", f"{key}={json.dumps(value, ensure_ascii=True)}"]
+        computer_use = None
+        if context.computer_use:
+            from agent_launcher.harnesses import computer_use as computer_use_local
+            computer_use = computer_use_local.evaluate(context.gateway.store.home, command[0])
+            command += computer_use.options
+            if computer_use.status == "degraded":
+                warnings.append(computer_use.notice)
+        browser_use = None
+        if context.browser_use:
+            from agent_launcher.harnesses import browser_use as browser_use_local
+            browser_use = browser_use_local.Check(context.gateway.store.home, tuple(context.browser_use["allow"]),
+                                                  tuple(context.browser_use["deny"]))
         if context.controlled:
             # Sessão aberta pelo orquestrador (que já validou o projeto): nada pode esperar clique. Confiança da
             # pasta só para esta pasta cadastrada e só neste processo (tabela inline TOML; nada é gravado em disco).
@@ -260,7 +272,8 @@ class Codex(Harness):
         environment = {**context.environment, **npm_managed_environment(command[0])}
         return LaunchPlan(self.ID, model, context.directory, command, environment, overrides, context.input_limit,
                           context_window, auto_compact_limit, {}, warnings, context.controlled, gateway.name,
-                          () if context.endpoint else (CODEX_KEY_VARIABLE,), vision=selected.vision)
+                          () if context.endpoint else (CODEX_KEY_VARIABLE,), vision=selected.vision,
+                          computer_use=computer_use, browser_use=browser_use)
 
     def session_files_key(self, plan) -> object | None:
         """O catálogo depende do modelo, do contexto, da visão e do Codex instalado (o catálogo nativo muda com ele)."""
@@ -280,14 +293,25 @@ class Codex(Harness):
     def prepare(self, plan) -> None:
         self.ensure_endpoint(plan)
         self.ensure_resumable(plan)
+        if plan.computer_use is not None:
+            from agent_launcher.harnesses import computer_use as computer_use_local
+            computer_use_local.finish(plan)
+        if plan.browser_use is not None:
+            from agent_launcher.harnesses import browser_use as browser_use_local
+            browser_use_local.start(plan)
 
     def run(self, plan, project: dict) -> int:
-        if plan.controlled:
-            return run_controlled_codex(plan, project["name"])
-        return super().run(plan, project)
+        try:
+            if plan.controlled:
+                return run_controlled_codex(plan, project["name"])
+            return super().run(plan, project)
+        finally:
+            if plan.browser_use is not None:
+                from agent_launcher.harnesses import browser_use as browser_use_local
+                browser_use_local.stop(plan)
 
     def hosts_itself(self, plan) -> bool:
-        return plan.controlled
+        return plan.controlled or plan.browser_use is not None
 
     def dry_run_extra(self, plan) -> dict:
         if not plan.controlled:

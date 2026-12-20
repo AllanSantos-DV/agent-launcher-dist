@@ -29,10 +29,9 @@ CHOICES = {"theme": ("light", "dark", "system"), "accent": ("green", "blue", "pu
 # conhece o preserva sem recusar o arquivo; ausente ou ilegível vale como desligado.
 LIMIT_KEY = "monthly_limit"
 # Regra de provedor do perfil: texto opcional nas preferências, preservado como o teto por uma versão que não o conhece.
-# Os modelos das conexões de gateway têm de começar com ele; ficam de fora o host do Copilot (catálogo próprio) e o
-# Antigravity (entra com a conta Google e não gasta o orçamento do gateway).
+# Os modelos das conexões de gateway têm de começar com ele; fica de fora o host do Copilot (catálogo próprio).
 MODEL_RULE_KEY = "required_model_prefix"
-MODEL_RULE_EXEMPT = frozenset({"copilot", "antigravity"})
+MODEL_RULE_EXEMPT = frozenset({"copilot"})
 MODEL_PREFIX_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+\-]{0,59}")
 BACKUP_DAYS = 30
 DEFAULT_HOME = Path.home() / ".agent-launcher"
@@ -42,6 +41,27 @@ DEFAULT_HOME = Path.home() / ".agent-launcher"
 SELECTIONS = "selections.json"
 LIMIT_NOTICE_KEY = "limit_notice"
 QUOTA_MESSAGE_MAX = 300
+
+
+# Verificação de URL do Browser Use (global em selections.json, por projeto dentro do projeto; o primeiro valor é o padrão).
+BROWSER_USE_KEY = "browser_use"
+URL_CHECKS = ("provedor", "local-permissivo")
+HOST_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+
+
+def browser_use_hosts(value) -> list[str]:
+    """Lista de hosts do Browser Use: texto separado por vírgula ou lista, em minúsculas e sem repetição; um `*.` no começo
+    vale como o próprio domínio (a regra já cobre os subdomínios). LauncherError se algum item não é só um host."""
+    items = [item for item in value.split(",") if item.strip()] if isinstance(value, str) else list(value or [])
+    hosts: list[str] = []
+    for item in items:
+        host = str(item).strip().lower().removeprefix("*.")
+        if not HOST_PATTERN.fullmatch(host):
+            raise LauncherError(f"{str(item).strip()!r} não é um host: informe só o nome (ex.: exemplo.com), sem esquema, "
+                                "caminho, porta nem espaço.")
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def quota_message(text: str, secrets: list[str]) -> str:
@@ -266,16 +286,91 @@ class Store:
 
     def set_pinned(self, project: dict, pinned: bool) -> None:
         """Fixa ou desafixa o projeto; o config.json não é tocado."""
+        self._set_project_flag(project, "pinned", pinned)
+
+    def computer_use_enabled(self, project: dict) -> bool:
+        """True se o projeto liberou o Computer Use local nas sessões do Codex. Desligado por padrão."""
+        chosen = self._selections()["projects"].get(project["id"])
+        return isinstance(chosen, dict) and chosen.get("computer_use") is True
+
+    def computer_use_enabled_for(self, directory) -> bool:
+        """`computer_use_enabled` do projeto cadastrado nessa pasta; False se a pasta não é de um projeto."""
+        key = path_key(str(directory))
+        return any(path_key(project["path"]) == key and self.computer_use_enabled(project) for project in self.data["projects"])
+
+    def set_computer_use(self, project: dict, enabled: bool) -> None:
+        """Libera ou bloqueia o Computer Use local do projeto; o config.json não é tocado."""
+        self._set_project_flag(project, "computer_use", enabled)
+
+    def _set_project_flag(self, project: dict, key: str, on: bool) -> None:
         selections = self._selections()
         chosen = selections["projects"].get(project["id"])
         if not isinstance(chosen, dict):
             chosen = selections["projects"][project["id"]] = {}
-        if pinned:
-            chosen["pinned"] = True
+        if on:
+            chosen[key] = True
         else:
-            chosen.pop("pinned", None)
+            chosen.pop(key, None)
             if not chosen:
                 del selections["projects"][project["id"]]
+        atomic_json(self.home / SELECTIONS, selections)
+
+    def browser_use_scope(self, project: dict | None = None) -> dict:
+        """O que foi gravado da verificação de URL do Browser Use no projeto (ou no global, com `project=None`), só os
+        valores que esta versão entende; o que falta não foi escolhido ali."""
+        selections = self._selections()
+        holder = selections if project is None else selections["projects"].get(project["id"])
+        stored = holder.get(BROWSER_USE_KEY) if isinstance(holder, dict) else None
+        stored = stored if isinstance(stored, dict) else {}
+        scope = {}
+        if stored.get("url_check") in URL_CHECKS:
+            scope["url_check"] = stored["url_check"]
+        for key in ("allow", "deny"):
+            hosts = stored.get(key)
+            if isinstance(hosts, list) and all(isinstance(host, str) and HOST_PATTERN.fullmatch(host) for host in hosts):
+                scope[key] = list(hosts)
+        return scope
+
+    def browser_use_options(self, project: dict | None = None) -> dict:
+        """A verificação de URL do Browser Use que vale: `{"url_check", "allow", "deny"}`. O que o projeto gravou vence o
+        global (`project=None` é só o global); o que ninguém gravou vale o padrão (`provedor`, listas vazias)."""
+        options = {"url_check": URL_CHECKS[0], "allow": [], "deny": []}
+        options.update(self.browser_use_scope())
+        if project is not None:
+            options.update(self.browser_use_scope(project))
+        return options
+
+    def browser_use_options_for(self, directory) -> dict:
+        """`browser_use_options` do projeto cadastrado nessa pasta; só o global se a pasta não é de um projeto."""
+        key = path_key(str(directory))
+        project = next((project for project in self.data["projects"] if path_key(project["path"]) == key), None)
+        return self.browser_use_options(project)
+
+    def set_browser_use(self, project: dict | None, **changes) -> None:
+        """Grava a verificação de URL do Browser Use no projeto (ou no global, com `project=None`): `url_check`
+        (`provedor` ou `local-permissivo`), `allow` e `deny` (listas de hosts). Só mexe no que vem em `changes`; `None`
+        ou lista vazia tira o valor (o projeto volta a herdar do global). Fica em selections.json, o config.json não muda."""
+        unknown = set(changes) - {"url_check", "allow", "deny"}
+        if unknown:
+            raise LauncherError(f"Opção desconhecida da verificação de URL do Browser Use: {', '.join(sorted(unknown))}")
+        if changes.get("url_check") is not None and changes["url_check"] not in URL_CHECKS:
+            raise LauncherError(f"Verificação de URL inválida: {changes['url_check']!r}. Use {' ou '.join(URL_CHECKS)}.")
+        selections = self._selections()
+        holder = selections if project is None else selections["projects"].setdefault(project["id"], {})
+        scope = holder.get(BROWSER_USE_KEY) if isinstance(holder.get(BROWSER_USE_KEY), dict) else {}
+        for key, value in changes.items():
+            if key != "url_check":
+                value = browser_use_hosts(value)
+            if value:
+                scope[key] = value
+            else:
+                scope.pop(key, None)
+        if scope:
+            holder[BROWSER_USE_KEY] = scope
+        else:
+            holder.pop(BROWSER_USE_KEY, None)
+        if project is not None and not holder:
+            del selections["projects"][project["id"]]
         atomic_json(self.home / SELECTIONS, selections)
 
     def _project_label(self, value: str, own: dict | None = None) -> str:
@@ -777,8 +872,8 @@ class Store:
         self.save()
 
     def check_model(self, connection: dict, model: str) -> None:
-        """Com a regra de provedor ligada, recusa o modelo que não começa com o prefixo do perfil. As conexões do Copilot
-        (outro host) e do Antigravity (conta Google) não entram na regra."""
+        """Com a regra de provedor ligada, recusa o modelo que não começa com o prefixo do perfil. A conexão do Copilot
+        (outro host) não entra na regra."""
         prefix = self.required_model_prefix()
         if prefix is None or connection.get("connector") in MODEL_RULE_EXEMPT or model.startswith(prefix):
             return

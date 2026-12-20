@@ -1,6 +1,6 @@
 # Agent Launcher
 
-Abre **Claude Code**, **Codex**, **GitHub Copilot CLI**, **Aider** (agente local, opcional) e **Antigravity** (agente do Google, com a conta Google) nos seus projetos, e configura o chat do Copilot no
+Abre **Claude Code**, **Codex**, **GitHub Copilot CLI**, **Aider** (agente local, opcional) e **Antigravity** (agente do Google) nos seus projetos, e configura o chat do Copilot no
 **VS Code** e o **GitHub Copilot app**, usando o provedor de modelos que você escolher: um proxy LiteLLM ou host próprio
 (inclusive na rede ou por VPN), roteadores como **9router**, **OmniRoute** e **OpenRouter**, as APIs da **Anthropic** e da
 **OpenAI**, um **Ollama** neste computador, ou qualquer host compatível com Anthropic Messages, OpenAI Responses ou Chat Completions.
@@ -141,7 +141,7 @@ ou Entra ID, Store removida ou restrita, MSIX por usuário bloqueado, winget des
 | Codex | aba do Windows Terminal | OpenAI Responses | — |
 | GitHub Copilot CLI | aba do Windows Terminal | Messages (Claude), Responses (GPT-5 em diante), Chat Completions (os outros) | não precisa |
 | Aider | aba do Windows Terminal | Chat Completions | — |
-| Antigravity (`agy`) | aba do Windows Terminal | nativo do Google, com a conta Google | — |
+| Antigravity (`agy`) | aba do Windows Terminal | Chat Completions, pela conexão do Launcher | — |
 | VS Code | janela do VS Code no perfil **Agent Launcher** | os três, pelo endpoint local | não precisa |
 | GitHub Copilot app | o app, com o provider **Agent Launcher — conexão** | Responses (GPT-5 em diante) e Chat Completions, pelo endpoint local | o app pede conta GitHub |
 
@@ -156,12 +156,15 @@ janela de 16384 tokens (`num_ctx`), porque sem isso o Ollama usa uma janela bem 
 OpenAI-compatível (`openai/`). A sessão abre sem telemetria, sem aviso de versão e sem a pergunta de modelo desconhecido;
 **Sem pedir permissão** vira `--yes-always`. O Aider grava `.aider.*` na pasta do projeto; **Retomar última** passa `--restore-chat-history` quando a pasta tem `.aider.chat.history.md` (não há lista de conversas para escolher).
 
-**Antigravity (agente do Google).** O `agy` roda os modelos Gemini no agente nativo do Google, com a sua conta Google.
-Instale pelo cartão (ou `launcher cli --install antigravity`), entre com `agy login` (ou `agy login --no-browser`) e cadastre em
-**Conexões** o conector **Google Antigravity (conta Google)**, sem endereço nem chave: a conexão confere `agy login --status`
-e a lista de modelos vem de `agy models`. `launcher cli` mostra se a conta está logada. **O que não faz:** não passa por
-gateway nem pelo endpoint local, porque o `agy` só usa endereço próprio falando a API nativa do Gemini (`/v1beta/...`), que
-os hosts de Messages, Responses e Chat Completions não servem. **Sem pedir permissão** vira `--dangerously-skip-permissions`.
+**Antigravity (agente do Google).** O `agy` usa a conexão do Launcher como os outros destinos, sem login de conta e sem passo
+manual: aparece para toda conexão que serve Chat Completions e roda os modelos dela. O Launcher monta o ambiente da sessão com
+o gateway de LLM do próprio `agy` (`AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` e `AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai`,
+documentados pelo Google); com ele o `agy` não pede nem usa o `agy login`, e a chave vai só no ambiente do processo (a chave
+real, direta ao host, ou a de mentira, pelo endpoint local). O `agy` descobre os modelos em `GET /v1/models` da conexão, e o
+`--model` tem de ser um deles. O `agy` acrescenta `/v1/chat/completions` à base: ligado o endpoint local da conexão a base é a
+dele; direto ao host, o host precisa servir Chat Completions em `.../v1`, senão a sessão falha dizendo para ligar o endpoint
+local. Instale pelo cartão (ou `launcher cli --install antigravity`). A regra de provedor do perfil vale para o Antigravity
+como para os outros destinos. **Sem pedir permissão** vira `--dangerously-skip-permissions`.
 O `agy` guarda uma base por conversa e só registra a pasta da última de cada uma: **Retomar última** abre essa conversa
 (`--conversation`), e a lista de conversas e o histórico mostram uma por pasta, sem título; o uso e o custo do
 Antigravity não entram no relatório de uso.
@@ -509,6 +512,33 @@ Desligado por padrão. A caixa **Bypass de permissões** vale só para a próxim
 **Opções (⋯) → Bypass marcado por padrão** (ou `launcher.py preferences --bypass-default on`). No Claude acrescenta
 `--dangerously-skip-permissions`; no Codex, `--dangerously-bypass-approvals-and-sandbox`, que **também desliga o sandbox**.
 
+### Computer Use local (Codex)
+
+Opção **por projeto, desligada por padrão**: com ela, as sessões Codex do projeto capturam a janela de um aplicativo e
+digitam ou clicam nela, sem o aplicativo de desktop do provedor. Liga em **botão direito no projeto → Liberar o Computer
+Use local (Codex)…** ou com `launcher.py projects edit PROJETO --computer-use` (`--no-computer-use` bloqueia).
+
+O Launcher usa o runtime oficial que já está no disco (a cópia do aplicativo do provedor ou uma obtida antes), com
+os três executáveis com assinatura Authenticode da OpenAI conferida; sem ele, baixa só o necessário (cerca de 78 MB) do canal oficial, por
+leitura parcial do pacote. Cada etapa vira linha no console, registro e notificação do Windows. Sem área de trabalho
+interativa, com o ajudante bloqueado ou sem rede, a sessão abre sem Computer Use, com o motivo e o que fazer. A regra de
+saída de rede e os limites estão em [docs/computer-use-local.md](docs/computer-use-local.md).
+
+### Verificação de URL do Browser Use (Codex)
+
+O plugin Browser Use consulta o provedor (`chatgpt.com`) com a URL completa antes de navegar ou ler uma página. Por padrão
+(`provedor`) o Launcher não mexe nisso. Com **`local-permissivo`**, ele sobe, junto com a sessão Codex, um respondedor
+em 127.0.0.1 (porta aleatória, encerrado com a sessão, sem encaminhar nada para fora), aponta
+`BROWSER_USE_BACKEND_API_URL` para ele e decide a permissão: toda URL é liberada, menos os hosts da lista de negados (ou
+fora da lista de permitidos). Cada pedido vira linha no registro, com a URL sem a query.
+
+Escolha em **Opções (⋯) → Verificação de URL do Browser Use…** (global) ou no botão direito do projeto, ou, sem janela:
+`launcher preferences --browser-use-url-check local-permissivo` (global) e
+`launcher projects edit PROJETO --browser-use-url-check provedor|local-permissivo|herdar` (por projeto), com
+`--browser-use-allow-hosts` e `--browser-use-deny-hosts` para as listas. Se o respondedor não sobe, a sessão não abre
+(abrir sem ele mandaria a URL ao provedor), com o motivo e como voltar para `provedor`. Detalhes, falhas e limites em
+[docs/browser-use-url-local.md](docs/browser-use-url-local.md).
+
 ### Sessão controlada por orquestrador
 
 `desktop.py --controlled` ou `launcher.py launch --controlled` abre uma sessão para um orquestrador externo coordenar.
@@ -770,7 +800,7 @@ launcher usage --days 7   # tokens e custo de cada um dos 7 últimos dias (1 a 3
 launcher usage --blocks   # blocos de 5 h de uso dos últimos 8 dias, do mais recente para trás, com o tempo restante do ativo (custo = equivalente de API; hora local; --tsv em tabela, --active só o ativo)
 launcher usage --by-source --connection Central --month 2026-11 --tsv   # custo do mês por fonte, como o conector informa (JSON sem --tsv); só em conector com a rota costs
 launcher usage --limit 100,50    # teto de gasto do mês deste perfil (US$); off desliga; a janela só avisa a 80% e 100%
-launcher model-rule --prefix foundry.   # regra de provedor do perfil: salvar ou abrir sessão com modelo que não começa com o prefixo é recusado (as conexões do Copilot e do Antigravity, que entra com a conta Google, ficam de fora); off desliga; sem --prefix mostra a regra (`preferences.required_model_prefix` no `config.json`; sem o campo, não há regra)
+launcher model-rule --prefix foundry.   # regra de provedor do perfil: salvar ou abrir sessão com modelo que não começa com o prefixo é recusado (a conexão do Copilot fica de fora); off desliga; sem --prefix mostra a regra (`preferences.required_model_prefix` no `config.json`; sem o campo, não há regra)
 launcher status --usage        # o mesmo JSON; cada `activity` ganha context_tokens, cost_usd, window_warning e usage_reason (null com o motivo quando não se sabe), ver abaixo
 launcher status                # um JSON: CLIs, conexões (cota), endpoint, sessões abertas (cada uma com `activity`: `state` working|idle|unknown e `last_activity`, ver abaixo), projetos e uso do mês; sem chaves
 launcher completion powershell >> $PROFILE   # Tab completa comandos, opções, CLIs, projetos e conexões no PowerShell
@@ -781,6 +811,8 @@ launcher topmost on --title "Jarvis"   # janela sempre por cima (off, resume, st
 launcher front "C:\docs\relatorio.pdf" # abrir por cima, a pedido do usuário
 launcher keys --project "Meu app" --screen      # ver e responder um diálogo aberto (keys ... down enter)
 launcher preferences --sessions-monitor other   # sessões em segundo plano no outro monitor
+launcher preferences --browser-use-url-check local-permissivo   # Codex: o Launcher responde à consulta de URL do Browser Use em 127.0.0.1 (padrão: provedor); sem opção, mostra o valor, as listas e o estado
+launcher projects edit "Meu app" --browser-use-url-check herdar --browser-use-deny-hosts "x.com,y.org"   # por projeto; as listas e o valor do projeto vencem o global
 ```
 
 `--dry-run` mostra o plano (comando, overrides, contexto, avisos) com a chave mascarada, sem rede e sem salvar nada. Quando o host informou algo do modelo, o JSON ganha a chave `model_catalog` (`context_window`, `input_per_million` e `output_per_million` em US$ por 1M de tokens, `confirmed`), igual para Claude Code, Codex e Copilot CLI; o que o host não informou vem `null` (nunca zero) e as demais chaves ficam como eram. É só informação: não bloqueia a abertura.

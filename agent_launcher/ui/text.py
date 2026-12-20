@@ -18,7 +18,7 @@ from agent_launcher.domain.catalog import CLAUDE_FAMILIES, ModelInfo, base_model
 from agent_launcher.domain.errors import LauncherError
 from agent_launcher.domain.files import project_path
 from agent_launcher.domain.gateway import Gateway
-from agent_launcher.domain.store import Store
+from agent_launcher.domain.store import URL_CHECKS, Store
 from agent_launcher.harnesses import cli_update
 from agent_launcher.harnesses import installers as clis
 from agent_launcher.harnesses.installers import CliInstallError
@@ -1324,6 +1324,45 @@ def endpoint_log(store: Store, options) -> int:
     return 0
 
 
+def add_browser_use_arguments(parent: argparse.ArgumentParser, project: bool) -> None:
+    """As três opções da verificação de URL do Browser Use (valor e listas de hosts); no projeto, `herdar` volta ao global."""
+    scope = "deste projeto" if project else "global"
+    parent.add_argument("--browser-use-url-check", dest="browser_use_url_check",
+                        choices=(*URL_CHECKS, "herdar") if project else URL_CHECKS,
+                        help=f"Verificação de URL do Browser Use nas sessões Codex ({scope}): provedor (padrão) consulta o "
+                             "provedor; local-permissivo responde no próprio Launcher, sem mandar a URL para fora"
+                             + ("; herdar tira a escolha do projeto" if project else ""))
+    parent.add_argument("--browser-use-allow-hosts", dest="browser_use_allow_hosts", metavar="HOSTS",
+                        help=f"Hosts permitidos ({scope}), separados por vírgula; com lista, os outros são negados; vazio limpa")
+    parent.add_argument("--browser-use-deny-hosts", dest="browser_use_deny_hosts", metavar="HOSTS",
+                        help=f"Hosts negados ({scope}), separados por vírgula; vazio limpa")
+
+
+def browser_use_changes(options: argparse.Namespace) -> dict:
+    """O que o comando pede para mudar na verificação de URL do Browser Use, só o que veio na linha (`herdar` vira None)."""
+    changes = {}
+    if options.browser_use_url_check is not None:
+        changes["url_check"] = None if options.browser_use_url_check == "herdar" else options.browser_use_url_check
+    for key in ("allow", "deny"):
+        if (value := getattr(options, f"browser_use_{key}_hosts")) is not None:
+            changes[key] = value
+    return changes
+
+
+def browser_use_report(store: Store, project: dict | None, where: str) -> str:
+    """A verificação de URL do Browser Use que vale, de onde vem e o estado da última sessão, em linhas para o terminal."""
+    from agent_launcher.harnesses import browser_use
+    options = store.browser_use_options(project)
+    own = project is not None and "url_check" in store.browser_use_scope(project)
+    origin = "" if project is None else " (escolhido neste projeto)" if own else " (herdado do global)"
+    lines = [f"Verificação de URL do Browser Use{' ' + where if where else ''}: {options['url_check']}{origin}"]
+    for key, label in (("allow", "Hosts permitidos"), ("deny", "Hosts negados")):
+        if options[key]:
+            lines.append(f"  {label}: {', '.join(options[key])}")
+    lines.append(browser_use.describe_state(store.home))
+    return "\n".join(lines)
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=f"{APP_NAME}: Claude Code, Codex, Copilot CLI, VS Code e Copilot app em provedores compatíveis.")
     result.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
@@ -1431,6 +1470,11 @@ def parser() -> argparse.ArgumentParser:
     edit.add_argument("--path")
     edit.add_argument("--pin", action="store_true", help="Fixar o projeto no topo da lista")
     edit.add_argument("--unpin", action="store_true", help="Tirar o projeto do topo da lista")
+    edit.add_argument("--computer-use", dest="computer_use", action="store_true", default=None,
+                      help="Liberar o Computer Use local nas sessões Codex deste projeto (desligado por padrão)")
+    edit.add_argument("--no-computer-use", dest="computer_use", action="store_false",
+                      help="Bloquear o Computer Use local neste projeto")
+    add_browser_use_arguments(edit, project=True)
     remove = actions.add_parser("remove", help="Remover cadastro, sem excluir a pasta")
     remove.add_argument("reference", help="Nome, ID ou caminho")
     listing = actions.add_parser("list", help="Listar os projetos (JSON)")
@@ -1503,6 +1547,7 @@ def parser() -> argparse.ArgumentParser:
     preferences.add_argument("--sessions-monitor", choices=("primary", "other"),
                              help="Sessões em segundo plano no outro monitor (o que não tem a janela sempre por cima), "
                                   "se existir")
+    add_browser_use_arguments(preferences, project=False)
     top = commands.add_parser("topmost", help="Janela sempre por cima (ex.: a tela do orquestrador)")
     top.add_argument("state", choices=("on", "off", "resume", "status"),
                      help="on marca e mantém; off desmarca; resume encerra um 'front' em andamento")
@@ -1664,7 +1709,7 @@ def describe_cli_version(found: dict) -> str:
 
 def show_clis() -> None:
     """`launcher cli`: onde está cada ferramenta que o launcher instala, a versão das CLIs com atualização automática e, nas
-    que têm login próprio (Antigravity), o estado da conta."""
+    que têm login próprio, o estado da conta."""
     for cli in clis.installable():
         located = clis.locate(cli)
         print(f"{clis.label(cli)}: {located or 'não instalado'}")
@@ -1803,16 +1848,30 @@ def main(arguments: list[str] | None = None) -> int:
             elif options.project_action == "edit":
                 if options.pin and options.unpin:
                     raise LauncherError("Use --pin ou --unpin, não os dois.")
-                if options.name is None and options.path is None and not (options.pin or options.unpin):
-                    raise LauncherError("Informe --name, --path, --pin e/ou --unpin.")
+                browser_use = browser_use_changes(options)
+                if (options.name is None and options.path is None and not (options.pin or options.unpin)
+                        and options.computer_use is None and not browser_use):
+                    raise LauncherError("Informe --name, --path, --pin, --unpin, --computer-use, --no-computer-use ou "
+                                        "--browser-use-url-check, --browser-use-allow-hosts e/ou --browser-use-deny-hosts.")
                 if options.name is None and options.path is None:
                     project = store.find(options.reference)
                 else:
                     project = store.update(options.reference, options.name, options.path)
                 if options.pin or options.unpin:
                     store.set_pinned(project, options.pin)
+                if browser_use:
+                    store.set_browser_use(project, **browser_use)
+                if options.computer_use is not None:
+                    from agent_launcher.harnesses.computer_use import describe_state
+                    store.set_computer_use(project, options.computer_use)
                 print(f"Projeto atualizado: {project['name']}\n{project['path']}"
-                      + ("\nFixado no topo da lista." if options.pin else "\nFora do topo da lista." if options.unpin else ""))
+                      + ("\nFixado no topo da lista." if options.pin else "\nFora do topo da lista." if options.unpin else "")
+                      + ("\nComputer Use local liberado nas sessões Codex deste projeto. O modelo passa a capturar a tela e a "
+                         "controlar teclado e mouse dos aplicativos abertos; o runtime oficial do provedor é usado do disco "
+                         "ou baixado (cerca de 78 MB) e a assinatura é conferida.\n" + describe_state(store.home)
+                         if options.computer_use else "\nComputer Use local bloqueado neste projeto."
+                         if options.computer_use is False else "")
+                      + ("\n" + browser_use_report(store, project, "neste projeto") if browser_use else ""))
             elif options.project_action == "remove":
                 store.remove(options.reference)
                 print("Cadastro removido. A pasta do projeto foi preservada.")
@@ -1876,11 +1935,14 @@ def main(arguments: list[str] | None = None) -> int:
                 store.set_preference("cli_auto_update", options.cli_auto_update == "on")
             if options.sessions_monitor:
                 store.set_preference("sessions_secondary_monitor", options.sessions_monitor == "other")
+            if changes := browser_use_changes(options):
+                store.set_browser_use(None, **changes)
             print(f"Bypass marcado por padrão: {'sim' if store.preference('bypass_default') else 'não'}")
             print(f"Atualização automática: {'sim' if store.preference('auto_update') else 'não'}")
             print(f"Atualização automática das CLIs: {'sim' if store.preference('cli_auto_update') else 'não'}")
             print(f"Sessões em segundo plano: "
                   f"{'no outro monitor, se existir' if store.preference('sessions_secondary_monitor') else 'onde abrirem'}")
+            print(browser_use_report(store, None, ""))
         elif options.action == "topmost":
             if options.state == "on":
                 if not options.title:

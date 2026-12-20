@@ -57,6 +57,8 @@ class LaunchPlan:
     endpoint: EndpointRoute | None = None  # a sessão vai pelo endpoint local, não direto ao host
     worktree: agent_launcher.session.worktree.Worktree | None = None  # a sessão abre num worktree do projeto (`launch --worktree`); `directory` é a pasta dele
     fork: bool = False              # retomada como cópia da conversa (`launch --resume --conversation ID --fork`)
+    computer_use: object | None = None  # decisão do Computer Use local (harnesses.computer_use.Result); None = projeto não liberou
+    browser_use: object | None = None  # verificação de URL do Browser Use pelo Launcher (harnesses.browser_use.Check); None = provedor
 
     @property
     def public_overrides(self) -> dict[str, str]:
@@ -86,6 +88,8 @@ class LaunchContext:
     conversation: str | None = None  # id da conversa a retomar (None: a última, --continue/resume --last)
     endpoint: EndpointRoute | None = None  # preferência da conexão ligada: o adaptador aponta a sessão para o endpoint
     fork: bool = False  # retomar a conversa como cópia: a original fica como está e a sessão abre numa conversa nova
+    computer_use: bool = False  # o projeto liberou o Computer Use local (só o Codex o usa)
+    browser_use: dict | None = None  # opções da verificação de URL do Browser Use quando valem `local-permissivo` (só o Codex a usa)
 
 
 def uses_endpoint(gateway, harness) -> bool:
@@ -160,9 +164,13 @@ def build_plan(gateway, cli: str, directory: str, model: str, resume: bool = Fal
             environment.pop(key)
             scrubbed.add(upper)
     route = endpoint_route(gateway, harness)
+    computer_use = store is not None and store.computer_use_enabled_for(directory)
+    browser_use = store.browser_use_options_for(directory) if store is not None else None
+    if browser_use and browser_use["url_check"] != "local-permissivo":
+        browser_use = None
     context = LaunchContext(gateway, catalog, selected, model, model, path, resume, bypass_permissions, controlled,
                             preserve_terminal_title, admin_note, command, environment, warnings, input_limit, conversation,
-                            route, fork)
+                            route, fork, computer_use, browser_use)
     plan = harness.plan(context)
     plan.endpoint = route
     plan.worktree = worktree

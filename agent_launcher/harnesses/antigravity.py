@@ -1,9 +1,11 @@
-"""Antigravity CLI (`agy`): o agente nativo do Google, para os modelos Gemini, com a conta Google do usuário.
+"""Antigravity CLI (`agy`): o agente do Google, com os modelos da conexão do Launcher, sem login de conta.
 
-Não vai pelo gateway: o `agy` só usa endereço próprio com `modelProvider: "gemini"`, `GEMINI_API_KEY` e
-`GOOGLE_GEMINI_BASE_URL`, e fala a API nativa do Gemini (`/v1beta/models/<modelo>:generateContent`), que os hosts de
-Messages, Responses e Chat Completions não servem. O login é o do próprio `agy` (`agy login`, no chaveiro do Windows); o
-launcher confere `agy login --status` na verificação da conexão e nunca lê nem grava a credencial.
+O acesso vem da mesma conexão dos outros destinos, pelo gateway de LLM do próprio `agy` (documentado pelo Google em
+docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway): `AGY_LLM_GATEWAY_URL` (a origem,
+sem `/v1`: o `agy` acrescenta `/v1/chat/completions`), `AGY_LLM_GATEWAY_API_KEY` (enviada como Bearer) e
+`AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai` (Chat Completions). Com elas o `agy` não pede nem usa login Google e descobre os modelos
+em `GET /v1/models` da própria conexão (pelo endpoint local, o catálogo do Launcher). O `--model` precisa ser um id dessa lista.
+O login do `agy` (`agy login`) não é consultado nem tocado.
 
 Conversas: o `agy` grava uma base SQLite por conversa em `<dados>/conversations/<id>.db`, sem pasta de trabalho nem título
 em coluna legível (os passos são blobs binários), e a pasta de cada uma só aparece em `<dados>/cache/last_conversations.json`
@@ -16,11 +18,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 
 from agent_launcher.domain import cache
-from agent_launcher.domain.catalog import Catalog, ModelInfo
+from agent_launcher.domain.catalog import Catalog, ModelInfo, protocol_for
 from agent_launcher.domain.errors import LauncherError
 from agent_launcher.harnesses import installers
 from agent_launcher.harnesses.base import Conversation, Harness, HistoryItem, same_folder
@@ -32,47 +33,14 @@ INSTALL_HOSTS = ("antigravity.google",)
 SCRIPT_LIMIT = 1024 * 1024
 DOWNLOAD_TIMEOUT = 30
 INSTALL_TIMEOUT = 900
-STATUS_TIMEOUT = 30
-MODELS_TIMEOUT = 60
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 CONVERSATION_TITLE = "Última conversa desta pasta"
-NOT_INSTALLED = ("O Antigravity CLI (agy) não está instalado. Use 'Instalar' na interface ou "
-                 "'launcher.py cli --install antigravity'.")
-NOT_SIGNED_IN = ("A conta Google não está conectada ao Antigravity CLI: entre com `agy login` (ou `agy login --no-browser`) "
-                 "e tente de novo.")
+KEY_VARIABLE = "AGY_LLM_GATEWAY_API_KEY"
 
 
 def data_folder() -> Path:
     """Pasta de dados do `agy` (`~/.gemini/antigravity-cli`): configuração, conversas e cache."""
     return Path.home() / ".gemini" / "antigravity-cli"
-
-
-def _agy(executable: str, arguments: list[str], timeout: int) -> subprocess.CompletedProcess:
-    """Roda `agy <arguments>` sem janela; LauncherError se não inicia ou passa de `timeout` segundos."""
-    shown = f"agy {' '.join(arguments)}"
-    try:
-        return installers._run([executable, *arguments], timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise LauncherError(f"`{shown}` não respondeu em {timeout} s.") from None
-    except OSError as error:
-        raise LauncherError(f"Não foi possível executar `{shown}` ({executable}): {error.strerror or error}") from None
-
-
-def login_state(executable: str) -> bool:
-    """O `agy` está com a conta conectada? `agy login --status` sai com 0 logado e 1 não logado; qualquer outro código é
-    falha do comando e levanta LauncherError em vez de virar um dos dois estados."""
-    result = _agy(executable, ["login", "--status"], STATUS_TIMEOUT)
-    if result.returncode in (0, 1):
-        return result.returncode == 0
-    raise LauncherError(f"`agy login --status` terminou de forma inesperada: {installers._tail(result)}")
-
-
-def list_models(executable: str) -> str:
-    """Saída de `agy models` (o aviso de progresso vai para o stderr); LauncherError se o comando falha."""
-    result = _agy(executable, ["models"], MODELS_TIMEOUT)
-    if result.returncode:
-        raise LauncherError(f"`agy models` falhou: {installers._tail(result)}")
-    return result.stdout
 
 
 def _last_conversations() -> dict[str, str]:
@@ -109,15 +77,17 @@ class Antigravity(Harness):
     ID = "antigravity"
     LABEL = "Antigravity"
     KIND = "terminal"
-    CONSUMES = ("native",)
+    CONSUMES = ("chat_completions",)
     CAPABILITIES = frozenset({"resume", "bypass"})
-    SUBTITLE = "Gemini no agente do Google"
+    SUBTITLE = "Agente do Google"
     SYMBOL = "terminal"
     TAB_COLOR = "#1A73E8"
     BYPASS_RISK = "Aprova sozinho toda permissão de ferramenta que o agy pede (--dangerously-skip-permissions)."
     EXECUTABLE = "agy"
     RESUME_BY_ID = True
-    SCRUB = frozenset({"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"})
+    ENDPOINT_SESSIONS = True
+    SCRUB = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"})
+    SCRUB_PREFIXES = ("AGY_LLM_GATEWAY_",)
     MISSING_HINT = f"baixe {INSTALL_URL} e rode: powershell -ExecutionPolicy Bypass -File install.ps1 --skip-path"
 
     def native_paths(self) -> list[Path]:
@@ -127,46 +97,40 @@ class Antigravity(Harness):
     def install_steps(self) -> list:
         return [("instalador oficial", install_agy)]
 
+    def eligible(self, record: ModelInfo, catalog: Catalog) -> bool:
+        """Modelo de conversa com ferramentas (o `agy` é um agente) que o host serve por Chat Completions."""
+        return record.chat and protocol_for(record, catalog.protocols, catalog.any_model, self.CONSUMES) is not None
+
     def describe_model(self, record: ModelInfo, catalog: Catalog) -> tuple[str, str]:
-        return "", "Modelo do Google no agente nativo do Google, com a sua conta Google (sem gateway)."
+        return "", "Modelo da conexão do Launcher por Chat Completions, no agente do Google (sem login de conta)."
 
     def command_for(self, path: Path, repair: bool = True) -> list[str]:
         if path.suffix.lower() != ".exe":
             raise LauncherError(f"{path} não é o executável do Antigravity CLI (agy.exe).")
         return [str(path)]
 
-    def require_login(self) -> str:
-        """Executável do `agy` com a conta conectada; LauncherError, dizendo o que fazer, se ele falta ou não há login."""
-        executable = self.find_executable()
-        if not executable:
-            raise LauncherError(NOT_INSTALLED)
-        if not login_state(executable):
-            raise LauncherError(NOT_SIGNED_IN)
-        return executable
-
-    def ensure_resumable(self, plan) -> None:
-        """Antes de abrir a aba: sem login a sessão nem começa, e o erro chega a quem pediu a abertura, não a uma aba que
-        abriria só para mostrá-lo. É o mesmo `agy login --status` que a verificação da conexão faz dentro da aba."""
-        self.require_login()
-
-    def account_state(self) -> tuple[bool, str] | None:
-        executable = self.find_executable()
-        if not executable:
-            return None
-        try:
-            signed_in = login_state(executable)
-        except LauncherError as error:
-            return False, f"estado da conta indisponível: {error}"
-        return (True, "logado") if signed_in else (False, "não logado: entre com `agy login`")
-
     def plan(self, context) -> LaunchPlan:
+        gateway = context.gateway
+        if context.endpoint:
+            from agent_launcher.endpoint.registry import PLACEHOLDER_KEY
+            origin, key = context.endpoint.url, PLACEHOLDER_KEY
+        else:
+            url = gateway.protocols["chat_completions"].rstrip("/")
+            if not url.endswith("/v1"):
+                raise LauncherError(f"O agy acrescenta /v1/chat/completions à base e o host de {gateway.name} serve Chat "
+                                    f"Completions em {url}: ligue as sessões pelo endpoint local nesta conexão.")
+            origin, key = url.removesuffix("/v1"), gateway.token
+        overrides = {"AGY_LLM_GATEWAY_URL": origin, KEY_VARIABLE: key, "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "openai"}
         command = [*context.command, "--model", context.model]
         if context.bypass_permissions:
             command.append("--dangerously-skip-permissions")
         if context.resume:
             command += ["--conversation", context.conversation] if context.conversation else ["--continue"]
-        return LaunchPlan(self.ID, context.model, context.directory, command, context.environment, {}, context.input_limit,
-                          None, None, {}, context.warnings, False, context.gateway.name, ())
+        return LaunchPlan(self.ID, context.model, context.directory, command, context.environment, overrides, context.input_limit,
+                          None, None, {}, context.warnings, False, gateway.name, () if context.endpoint else (KEY_VARIABLE,))
+
+    def prepare(self, plan) -> None:
+        self.ensure_endpoint(plan)
 
     def has_previous_conversation(self, directory: Path) -> bool:
         return bool(self.conversations(directory, detail=False))

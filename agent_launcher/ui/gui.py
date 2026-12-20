@@ -241,6 +241,55 @@ class ThemeDialog(placement.GrowingDialog):
         return self.theme.currentData(), self.accent.currentData()
 
 
+class BrowserUseDialog(placement.GrowingDialog):
+    """Verificação de URL do Browser Use (Codex): valor e listas de hosts, global ou de um projeto; quem abre grava ao
+    aceitar. No projeto, a primeira opção volta a herdar a escolha global."""
+
+    CHOICES = (("Provedor: o Browser Use consulta o provedor antes de cada página", "provedor"),
+               ("Local permissivo: o Launcher responde nesta máquina, sem mandar a URL para fora", "local-permissivo"))
+
+    def __init__(self, options: dict, project: str | None, parent=None):
+        super().__init__(parent, QSize(620, 0))
+        self.setWindowTitle("Verificação de URL do Browser Use" + (f" • {project}" if project else ""))
+        layout = self.body_layout
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.mode = ReadableCombo()
+        self.mode.setAccessibleName("Verificação de URL")
+        if project:
+            self.mode.addItem("Herdar a escolha global", None)
+        for title, value in self.CHOICES:
+            self.mode.addItem(title, value)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(options["url_check"] or (None if project else "provedor"))))
+        form.addRow("Verificação", self.mode)
+        self.allow = QLineEdit(", ".join(options["allow"]))
+        self.allow.setAccessibleName("Hosts permitidos")
+        self.allow.setPlaceholderText("vazio: todos; com lista, os outros hosts são negados")
+        form.addRow("Hosts permitidos", self.allow)
+        self.deny = QLineEdit(", ".join(options["deny"]))
+        self.deny.setAccessibleName("Hosts negados")
+        self.deny.setPlaceholderText("vazio: nenhum")
+        form.addRow("Hosts negados", self.deny)
+        layout.addLayout(form)
+        layout.addWidget(label("Vale para as próximas sessões Codex. As listas só agem no modo local permissivo; os hosts "
+                               "valem com seus subdomínios, separados por vírgula.", "muted"))
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = QPushButton("Cancelar")
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(cancel)
+        save = QPushButton("Salvar")
+        save.setObjectName("primary")
+        save.setDefault(True)
+        save.clicked.connect(self.accept)
+        actions.addWidget(save)
+        self.footer_layout.addLayout(actions)
+
+    def chosen(self) -> dict:
+        """`{"url_check", "allow", "deny"}` como o Store grava: valor (None herda) e os dois textos de hosts."""
+        return {"url_check": self.mode.currentData(), "allow": self.allow.text(), "deny": self.deny.text()}
+
+
 class TextDialog(QDialog):
     """Texto selecionável só para leitura, com o botão que o copia inteiro (como o Copiar erro da faixa de avisos)."""
 
@@ -2158,6 +2207,7 @@ class LauncherWindow(QMainWindow):
         self.cli_update_preference.setChecked(self.store.preference("cli_auto_update"))
         self.cli_update_preference.toggled.connect(lambda checked: self.save_preference("cli_auto_update", checked))
         menu.addAction(self.cli_update_preference)
+        menu.addAction("Verificação de URL do Browser Use…", lambda: self.edit_browser_use())
         menu.addAction("Tema da interface…", self.choose_theme)
         menu.addAction("Instruções e comandos…", self.show_instructions)
         if release_notes_available():
@@ -3805,6 +3855,11 @@ class LauncherWindow(QMainWindow):
             menu.addAction("Copiar lista de projetos", self.copy_projects)
         if context and self.project:
             menu.addAction("Desafixar" if self.store.is_pinned(self.project) else "Fixar no topo", self.toggle_pinned)
+            if self.cli == "codex":
+                menu.addAction("Bloquear o Computer Use local" if self.store.computer_use_enabled(self.project)
+                               else "Liberar o Computer Use local (Codex)…", self.toggle_computer_use)
+                menu.addAction("Verificação de URL do Browser Use neste projeto…",
+                               lambda: self.edit_browser_use(self.project))
         if context and self.project and registry.get(self.cli).KIND == "terminal":
             menu.addAction("Nova sessão em worktree…", self.open_in_worktree).setEnabled(self.launch_button.isEnabled())
         menu.add_danger_action("Remover do launcher…", self.remove_project)
@@ -3877,6 +3932,47 @@ class LauncherWindow(QMainWindow):
             self.show_error(f"Não foi possível salvar o projeto fixado: {error}")
             return
         self.populate_projects(self.project["id"])
+
+    def toggle_computer_use(self) -> None:
+        """Libera o Computer Use local nas sessões Codex do projeto atual (com confirmação, porque o modelo passa a ver e
+        controlar a área de trabalho) ou o bloqueia. Desligado por padrão."""
+        if not self.project:
+            return
+        enabling = not self.store.computer_use_enabled(self.project)
+        if enabling:
+            answer = QMessageBox.question(
+                self, "Computer Use local",
+                f"Liberar o Computer Use nas sessões Codex de {self.project['name']}?\n\n"
+                "O modelo passa a capturar a tela e a controlar teclado e mouse dos aplicativos abertos. O Launcher usa o "
+                "runtime oficial do provedor: o que já está no disco, ou baixa só o necessário (cerca de 78 MB) do canal "
+                "oficial e confere a assinatura. Sem tela interativa, a sessão abre sem Computer Use, com aviso.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            self.store.set_computer_use(self.project, enabling)
+        except (LauncherError, OSError, ValueError) as error:
+            self.show_error(f"Não foi possível salvar o Computer Use local do projeto: {error}")
+            return
+        self.confirm_copy("Computer Use local liberado nas sessões Codex deste projeto." if enabling
+                          else "Computer Use local bloqueado neste projeto.")
+
+    def edit_browser_use(self, project: dict | None = None) -> None:
+        """Abre a verificação de URL do Browser Use do projeto (ou a global, sem projeto) e grava o que o usuário aceitar."""
+        scope = self.store.browser_use_scope(project)
+        dialog = BrowserUseDialog({"url_check": scope.get("url_check"), "allow": scope.get("allow", []),
+                                   "deny": scope.get("deny", [])}, project["name"] if project else None, self)
+        while dialog.exec():
+            try:
+                fresh = Store(self.store.home)
+                fresh.set_browser_use(project, **dialog.chosen())
+            except (LauncherError, OSError, ValueError) as error:
+                self.show_error(f"Não foi possível salvar a verificação de URL do Browser Use: {error}")
+                continue
+            self.store = fresh
+            self.confirm_copy("Verificação de URL do Browser Use salva para as próximas sessões Codex"
+                              + (" deste projeto." if project else "."))
+            return
 
     def edit_project(self):
         if not self.project:
