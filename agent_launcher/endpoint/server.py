@@ -3,7 +3,8 @@
 - Rotas: /v1/messages, /v1/responses, /v1/chat/completions (e /v1/messages/count_tokens), cada uma só se a conexão
   serve o protocolo; /v1/models devolve o catálogo do launcher (só modelos com ferramentas, com limites, capacidades,
   preço e fonte; `?capability=vision|audio|video|tools` exige as capacidades confirmadas, `?search=` filtra pelo trecho
-  do ID e `?source=` pela fonte); /usage devolve o uso do mês (`?month=AAAA-MM`, `?all=1` soma os perfis, `?limit=1`
+  do ID e `?source=` pela fonte; o cabeçalho `X-Agent-Launcher-Model: <id>` põe esse modelo no início da lista);
+  /usage devolve o uso do mês (`?month=AAAA-MM`, `?all=1` soma os perfis, `?limit=1`
   acrescenta o `limit_status` do teto mensal); /quota diz se a conexão e a reserva estão marcadas com cota esgotada;
   /status devolve o JSON do `launcher status` (somente leitura, sem chaves; `?month=AAAA-MM`); /health; /shutdown.
 - Autenticação: a da conexão (chave da DPAPI como Bearer ou x-api-key; nada quando o host já injeta). Qualquer
@@ -59,6 +60,7 @@ LOG_MAX_BYTES = 1_000_000  # endpoint.log: passando disso, fica a metade mais re
 BODY_LIMIT = 64 * 1024 * 1024
 ROUTES = {"/v1/messages": "messages", "/v1/messages/count_tokens": "messages", "/v1/responses": "responses",
           "/v1/chat/completions": "chat_completions", "/v1/embeddings": "chat_completions"}
+MODEL_HEADER = "X-Agent-Launcher-Model"
 CLIENT_CREDENTIALS = {"authorization", "x-api-key", "api-key", "proxy-authorization"}
 HOP_BY_HOP = {"host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
               "content-length", "accept-encoding"}
@@ -390,6 +392,13 @@ def with_search_and_source(entries: list[dict], search: str | None, source: str 
             and (not source or entry.get("source", "").casefold() == source.casefold())]
 
 
+def model_first(entries: list[dict], model: str | None) -> list[dict]:
+    """A lista com o item de ID `model` na frente e os demais na ordem de antes; sem o cabeçalho ou com um ID que a lista
+    não tem, a lista como veio. O `agy` só aceita os 32 primeiros modelos do gateway, e o da sessão tem de estar entre eles."""
+    position = next((index for index, entry in enumerate(entries) if entry["id"] == model), None)
+    return entries if position is None else [entries[position], *entries[:position], *entries[position + 1:]]
+
+
 def single_value(query: dict[str, list[str]], name: str) -> str | None:
     """Valor de um parâmetro da URL que só aceita um; ValueError se veio repetido."""
     values = query.get(name, [])
@@ -673,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
         except LauncherError as error:
             return self.error(502, str(error))
         data = with_search_and_source(with_capabilities(data, fields), search, source)
-        self.reply_json(200, {"object": "list", "data": data})
+        self.reply_json(200, {"object": "list", "data": model_first(data, self.headers.get(MODEL_HEADER))})
 
     def usage(self, query: dict[str, list[str]]):
         try:

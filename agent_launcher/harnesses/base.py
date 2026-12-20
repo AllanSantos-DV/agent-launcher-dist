@@ -198,6 +198,11 @@ class Harness:
     def eligible(self, record: ModelInfo, catalog: Catalog) -> bool:
         return record.chat
 
+    def refusal(self, record: ModelInfo, catalog: Catalog) -> str:
+        """O motivo, em uma frase, de `eligible` recusar o modelo, para a mensagem de quem o escolhe mesmo assim; vazio
+        quando o destino não tem motivo específico."""
+        return ""
+
     def model_id(self, requested: str, selected: ModelInfo, catalog: Catalog) -> str:
         """ID que vai para o destino (o Claude acrescenta [1m]); levanta LauncherError se o pedido não vale."""
         if requested != selected.id:

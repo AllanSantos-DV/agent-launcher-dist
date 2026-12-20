@@ -136,7 +136,9 @@ def build_plan(gateway, cli: str, directory: str, model: str, resume: bool = Fal
     listed = catalog.find(model)
     selected = listed or ModelInfo(base_model(model))
     if not catalog.allows(selected, cli):
-        raise LauncherError(f"O modelo {selected.id} não é compatível com o {cli} nesta conexão. Escolha um ID da lista.")
+        reason = harness.refusal(selected, catalog)
+        raise LauncherError(f"O modelo {selected.id} não é compatível com o {cli} nesta conexão"
+                            f"{f': {reason}' if reason else ''}. Escolha um ID da lista.")
     model = harness.model_id(model, selected, catalog)
     input_limit = selected.max_input_tokens if catalog.verified else None
     warnings = []

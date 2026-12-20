@@ -161,7 +161,11 @@ manual: aparece para toda conexão que serve Chat Completions e roda os modelos 
 o gateway de LLM do próprio `agy` (`AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` e `AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai`,
 documentados pelo Google); com ele o `agy` não pede nem usa o `agy login`, e a chave vai só no ambiente do processo (a chave
 real, direta ao host, ou a de mentira, pelo endpoint local). O `agy` descobre os modelos em `GET /v1/models` da conexão, e o
-`--model` tem de ser um deles. O `agy` acrescenta `/v1/chat/completions` à base: ligado o endpoint local da conexão a base é a
+`--model` tem de ser um deles, e o `agy` só aceita os 32 primeiros da lista: pelo endpoint local o plano manda o modelo da sessão
+no cabeçalho `X-Agent-Launcher-Model` (`AGY_LLM_GATEWAY_HEADERS`) e o `/v1/models` o devolve no início. O Antigravity só oferece o
+que o host serve por Chat Completions: com um host que não traduz qualquer modelo, ficam de fora o Claude (só por Messages) e o GPT
+que o host confirma em Responses (o `agy` não fala Responses: `AGY_LLM_GATEWAY_WIRE_PROTOCOL` só aceita `genai` e `openai`); escolher
+um deles falha dizendo o motivo. O `agy` acrescenta `/v1/chat/completions` à base: ligado o endpoint local da conexão a base é a
 dele; direto ao host, o host precisa servir Chat Completions em `.../v1`, senão a sessão falha dizendo para ligar o endpoint
 local. Instale pelo cartão (ou `launcher cli --install antigravity`). A regra de provedor do perfil vale para o Antigravity
 como para os outros destinos. **Sem pedir permissão** vira `--dangerously-skip-permissions`.

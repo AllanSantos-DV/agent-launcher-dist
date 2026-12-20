@@ -7,6 +7,10 @@ sem `/v1`: o `agy` acrescenta `/v1/chat/completions`), `AGY_LLM_GATEWAY_API_KEY`
 em `GET /v1/models` da própria conexão (pelo endpoint local, o catálogo do Launcher). O `--model` precisa ser um id dessa lista.
 O login do `agy` (`agy login`) não é consultado nem tocado.
 
+O `agy` só aceita os 32 primeiros modelos dessa lista e ignora o resto (`AGY_LLM_GATEWAY_MODELS` contorna, mas derruba
+`max_completion_tokens` de 65535 para 4096). Pelo endpoint local, o plano manda o modelo da sessão no cabeçalho
+`X-Agent-Launcher-Model` (`AGY_LLM_GATEWAY_HEADERS`) e o `/v1/models` o devolve no início da lista.
+
 Conversas: o `agy` grava uma base SQLite por conversa em `<dados>/conversations/<id>.db`, sem pasta de trabalho nem título
 em coluna legível (os passos são blobs binários), e a pasta de cada uma só aparece em `<dados>/cache/last_conversations.json`
 (pasta -> id da última conversa dela). Por isso o histórico por pasta lista uma conversa por pasta, a última, e retomar vai
@@ -21,7 +25,7 @@ import re
 from pathlib import Path
 
 from agent_launcher.domain import cache
-from agent_launcher.domain.catalog import Catalog, ModelInfo, protocol_for
+from agent_launcher.domain.catalog import Catalog, ModelInfo, prefers_responses, protocol_for
 from agent_launcher.domain.errors import LauncherError
 from agent_launcher.harnesses import installers
 from agent_launcher.harnesses.base import Conversation, Harness, HistoryItem, same_folder
@@ -99,7 +103,21 @@ class Antigravity(Harness):
 
     def eligible(self, record: ModelInfo, catalog: Catalog) -> bool:
         """Modelo de conversa com ferramentas (o `agy` é um agente) que o host serve por Chat Completions."""
-        return record.chat and protocol_for(record, catalog.protocols, catalog.any_model, self.CONSUMES) is not None
+        return (record.chat and protocol_for(record, catalog.protocols, catalog.any_model, self.CONSUMES) is not None
+                and not self.refusal(record, catalog))
+
+    def refusal(self, record: ModelInfo, catalog: Catalog) -> str:
+        """Por que o host não serve o modelo por Chat Completions, o único protocolo do `agy` (`WIRE_PROTOCOL` só aceita
+        `genai` e `openai`); vazio quando serve. Um host que não traduz qualquer modelo (`any_model`) serve o Claude só por
+        Messages e, no GPT que confirma Responses, recusa a chamada de ferramenta por Chat Completions (400 medido:
+        "To use function tools, use /v1/responses"); sem a confirmação (`responses` desconhecido), o host decide."""
+        if catalog.any_model:
+            return ""
+        if record.native_cli == "claude":
+            return "é Claude e o host o serve só por Messages (API da Anthropic), que o agy não fala"
+        if prefers_responses(record) and record.responses is True:
+            return "o host o serve com ferramentas por Responses, não por Chat Completions, o único protocolo que o agy fala"
+        return ""
 
     def describe_model(self, record: ModelInfo, catalog: Catalog) -> tuple[str, str]:
         return "", "Modelo da conexão do Launcher por Chat Completions, no agente do Google (sem login de conta)."
@@ -121,6 +139,9 @@ class Antigravity(Harness):
                                     f"Completions em {url}: ligue as sessões pelo endpoint local nesta conexão.")
             origin, key = url.removesuffix("/v1"), gateway.token
         overrides = {"AGY_LLM_GATEWAY_URL": origin, KEY_VARIABLE: key, "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "openai"}
+        if context.endpoint:
+            from agent_launcher.endpoint.server import MODEL_HEADER
+            overrides["AGY_LLM_GATEWAY_HEADERS"] = f"{MODEL_HEADER}: {context.model}"
         command = [*context.command, "--model", context.model]
         if context.bypass_permissions:
             command.append("--dangerously-skip-permissions")
