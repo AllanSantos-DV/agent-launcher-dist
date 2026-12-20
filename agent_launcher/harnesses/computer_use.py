@@ -128,8 +128,9 @@ def toml_value(value) -> str:
 
 
 def session_options(runtime: Runtime, codex_cli: str, home: Path) -> list[str]:
-    """Pares `-c` que declaram o `node_repl` como servidor MCP da sessão. Sem variável de pipe nativo: o pipe é do
-    aplicativo do provedor e forçá-lo faz o cliente falhar com `os error 2`. As variáveis de proxy e a base da
+    """Pares `-c` que declaram o `node_repl` como servidor MCP da sessão. O pipe nativo é do aplicativo do
+    provedor, que grava `SKY_CUA_NATIVE_PIPE` no `config.toml` do usuário e o Codex mescla essa tabela com a nossa:
+    desligá-lo aqui evita o `os error 2` do cliente na sessão do Launcher. As variáveis de proxy e a base da
     verificação de URL do Browser Use vão por `env_vars`: o Codex só repassa ao servidor MCP o que está listado, e o
     `node_repl` ignora o proxy da sessão se não o receber.
 
@@ -151,6 +152,7 @@ def session_options(runtime: Runtime, codex_cli: str, home: Path) -> list[str]:
             "NODE_REPL_TRUSTED_SERVICES": json.dumps(TRUSTED_SERVICES, separators=(",", ":")),
             "CODEX_CLI_PATH": codex_cli,
             "CODEX_HOME": state_home,
+            "SKY_CUA_NATIVE_PIPE": "0",
         },
     }
     options = ["-c", "features.prefer_mxc=true", "-c", f"sandbox_workspace_write.writable_roots={toml_value([state_home])}"]

@@ -1,3 +1,3 @@
-# Agent Launcher 1.3.31
+# Agent Launcher 1.3.32
 
-- **Computer Use local sob o sandbox padrão do Codex:** com o Computer Use ligado, a sessão em `workspace-write` falhava com `spawn EPERM` ao listar janelas, porque o sandbox do Windows sem MXC nega pipes ao processo filho. A sessão agora liga `features.prefer_mxc`, dá ao `node_repl` um `CODEX_HOME` próprio dentro da pasta de dados do Launcher e o libera como única pasta gravável extra. O `~/.codex` do usuário continua intocado e o sandbox do resto da sessão continua valendo. Se a pasta não puder ser criada, a sessão abre sem Computer Use e com aviso. Em computador sem MXC o erro pode voltar; ver `docs/computer-use-local.md`.
+- **Computer Use local com o aplicativo do provedor instalado:** o aplicativo de desktop do provedor grava `SKY_CUA_NATIVE_PIPE` no `config.toml` do usuário, e o Codex mescla essa tabela com a do Launcher. O ajudante tentava então um pipe que só existe no aplicativo e a sessão falhava com `native pipe is unavailable (os error 2)`. A sessão do Launcher agora desliga o pipe nativo, sem tocar no `config.toml` do usuário.
