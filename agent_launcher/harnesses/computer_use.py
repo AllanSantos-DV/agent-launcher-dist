@@ -48,6 +48,7 @@ BROWSER_USE_VARIABLE = "BROWSER_USE_BACKEND_API_URL"
 FORWARDED_VARIABLES = [*PROXY_VARIABLES, BROWSER_USE_VARIABLE]
 TRUSTED_SERVICES = {"browser": "@oai/browser-desktop/service", "sky": "@oai/sky/service"}
 STARTUP_TIMEOUT = 30
+SANDBOX_HOME_NAME = "codex-home"
 FETCH_DEADLINE = 900.0
 REQUEST_TIMEOUT = 60.0
 RETRY_DELAYS = (2.0, 6.0)
@@ -110,6 +111,13 @@ def app_runtimes_root() -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "OpenAI" / "Codex" / "runtimes" / RUNTIME_FOLDER
 
 
+def sandbox_home(home: Path) -> Path:
+    """`CODEX_HOME` próprio do `codex app-server` que o `sky` inicia dentro do sandbox da sessão: o Codex dele grava um
+    banco de estado e, no `CODEX_HOME` do usuário, o sandbox nega a escrita (e não pode ganhá-la: lá ficam a
+    configuração e a credencial)."""
+    return folder(home) / SANDBOX_HOME_NAME
+
+
 def toml_value(value) -> str:
     """Valor TOML de um override `-c`: texto, lista e tabela inline (as chaves de tabela entre aspas)."""
     if isinstance(value, (list, tuple)):
@@ -119,11 +127,18 @@ def toml_value(value) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-def session_options(runtime: Runtime, codex_cli: str) -> list[str]:
+def session_options(runtime: Runtime, codex_cli: str, home: Path) -> list[str]:
     """Pares `-c` que declaram o `node_repl` como servidor MCP da sessão. Sem variável de pipe nativo: o pipe é do
     aplicativo do provedor e forçá-lo faz o cliente falhar com `os error 2`. As variáveis de proxy e a base da
     verificação de URL do Browser Use vão por `env_vars`: o Codex só repassa ao servidor MCP o que está listado, e o
-    `node_repl` ignora o proxy da sessão se não o receber."""
+    `node_repl` ignora o proxy da sessão se não o receber.
+
+    O `node_repl` roda o código da sessão sob o sandbox do Codex. No sandbox legado do Windows (`unelevated`, o que
+    vale sem configuração) o Node filho não abre processo com pipe (`spawn EPERM` ao iniciar o ajudante), e o MXC não
+    tem esse limite: `features.prefer_mxc` o usa onde o computador o tem e cai no legado onde não. O `app-server` que o
+    `sky` inicia ali precisa de um `CODEX_HOME` gravável, e só essa pasta ganha escrita; o resto do sandbox fica como
+    o perfil da sessão o definiu."""
+    state_home = str(sandbox_home(home))
     node_repl = {
         "command": str(runtime.node_repl),
         "args": [],
@@ -135,9 +150,10 @@ def session_options(runtime: Runtime, codex_cli: str) -> list[str]:
             "NODE_REPL_TRUSTED_CODE_PATHS": str(runtime.node_modules),
             "NODE_REPL_TRUSTED_SERVICES": json.dumps(TRUSTED_SERVICES, separators=(",", ":")),
             "CODEX_CLI_PATH": codex_cli,
+            "CODEX_HOME": state_home,
         },
     }
-    options: list[str] = []
+    options = ["-c", "features.prefer_mxc=true", "-c", f"sandbox_workspace_write.writable_roots={toml_value([state_home])}"]
     for key, value in node_repl.items():
         options += ["-c", f"mcp_servers.node_repl.{key}={toml_value(value)}"]
     return options
@@ -353,7 +369,7 @@ def _decide(home: Path, codex_cli: str, desktop, app_root: Path | None, verify) 
     runtime, rejected = local_runtime(home, app_root, verify)
     if runtime is None:
         return Result("pending", reason="; ".join(rejected))
-    return Result("ready", session_options(runtime, codex_cli), runtime)
+    return Result("ready", session_options(runtime, codex_cli, home), runtime)
 
 
 class RangeFile(io.RawIOBase):
@@ -494,6 +510,16 @@ def _extract(home: Path, archive: zipfile.ZipFile, final: Path, lifecycle: Lifec
         shutil.rmtree(partial, ignore_errors=True)
 
 
+def _sandbox_home_problem(home: Path) -> str:
+    """Vazio se o `CODEX_HOME` gravável do `node_repl` existe (o sandbox só libera pasta que já existe); senão o motivo."""
+    target = sandbox_home(home)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return f"não consegui criar a pasta {target} do Codex do Computer Use ({error.strerror or error})."
+    return ""
+
+
 HELPER_ACTION = "Libere o ajudante no antivírus ou na política de aplicativos e abra a sessão de novo."
 
 
@@ -525,10 +551,10 @@ def finish(plan, lifecycle: Lifecycle | None = None, fetcher=fetch, helper=helpe
                 result = Result("degraded", reason=f"não consegui obter o runtime: {error}",
                                 action="Verifique a rede (o canal oficial é persistent.oaistatic.com) e abra a sessão de novo.")
             else:
-                result = Result("ready", session_options(runtime, plan.command[0]), runtime)
+                result = Result("ready", session_options(runtime, plan.command[0], home), runtime)
         if result.status == "ready":
             _restore_cursor(lifecycle, cursor_restorer or cursor.restore_if_orphaned)
-            problem = helper(result.runtime)
+            problem = _sandbox_home_problem(home) or helper(result.runtime)
             if problem:
                 result = Result("degraded", runtime=result.runtime, reason=problem, action=HELPER_ACTION)
         if result.status == "degraded":
