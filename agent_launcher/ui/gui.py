@@ -162,6 +162,9 @@ def button(text: str, symbol: str = "", role: str = "", parent=None) -> QPushBut
     return widget
 
 
+TEXT_VIEW_STYLE = ("QPlainTextEdit { background: #ffffff; color: #233e32; border: 1px solid #d5ded1; "
+                   "border-radius: 8px; padding: 6px; selection-background-color: #d5e6cf; }")
+
 class ProjectDialog(placement.GrowingDialog):
     """Edita nome e pasta de um projeto cadastrado (a pasta em si nunca é movida ou alterada)."""
 
@@ -308,8 +311,7 @@ class TextDialog(QDialog):
         self.box.setReadOnly(True)
         self.box.setAccessibleName(title)
         # cores explícitas: sem elas o texto segue a paleta do Windows (fundo escuro com a tinta escura do app)
-        bind_style(self.box, "QPlainTextEdit { background: #ffffff; color: #233e32; border: 1px solid #d5ded1; "
-                             "border-radius: 8px; padding: 6px; selection-background-color: #d5e6cf; }")
+        bind_style(self.box, TEXT_VIEW_STYLE)
         layout.addWidget(self.box, 1)
         self.actions = QHBoxLayout()
         self.copy_button = QPushButton(copy_label)
@@ -710,6 +712,7 @@ class ConversationsDialog(placement.GrowingDialog):
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
         self.preview.setAccessibleName("Prévia do fim da conversa")
+        bind_style(self.preview, TEXT_VIEW_STYLE)
         self.preview.setMinimumHeight(self.PREVIEW_HEIGHT)
         layout.addWidget(self.preview)
         self.previews: dict[str, str] = {}
