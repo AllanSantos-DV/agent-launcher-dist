@@ -107,6 +107,15 @@ def terminal_tab(terminal_exe: str, title: str, color: str, window_command: list
             "--tabColor", color, "cmd.exe", "/d", "/c", "call", *window_command, "&", "exit", "0"]
 
 
+def console_without_focus(minimized: bool) -> dict:
+    """Argumentos do Popen para o console separado de uma sessão de segundo plano nascer sem ativar: minimizado
+    (SW_SHOWMINNOACTIVE) ou, se a sessão deve ficar na tela, visível mas sem tomar o foco (SW_SHOWNOACTIVATE)."""
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 7 if minimized else 4
+    return {"startupinfo": info}
+
+
 def start_session(store: Store, project: dict, cli: str, model: str, resume: bool = False,
                   bypass_permissions: bool = False, controlled: bool = False,
                   connection: str | None = None, background: bool | None = None,
@@ -173,7 +182,8 @@ def start_session(store: Store, project: dict, cli: str, model: str, resume: boo
             except OSError as error:  # ex.: AppLocker barrando o Terminal portátil
                 print(f"Aviso: Windows Terminal não abriu ({error}); usando um console separado.", file=sys.stderr)
         return subprocess.Popen(command, cwd=directory, env=environment, shell=False,
-                                creationflags=subprocess.CREATE_NEW_CONSOLE)
+                                creationflags=subprocess.CREATE_NEW_CONSOLE,
+                                **(console_without_focus(minimized) if background else {}))
 
     if not background:
         return open_window()

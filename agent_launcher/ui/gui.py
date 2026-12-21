@@ -35,6 +35,7 @@ from agent_launcher.harnesses import installers as clis
 from agent_launcher.harnesses import registry, vscode
 from agent_launcher.platform import focus, keys, terminal
 from agent_launcher.session import reopen
+from agent_launcher.session.conversation_search import all_projects_with_usage, conversation_usages
 from agent_launcher.session.conversations import conversations_for, has_conversation_for
 from agent_launcher.session.preview import (REMINDER, new_session_command, plan_report, plan_text, planned,
                                             resume_command)
@@ -44,7 +45,8 @@ from agent_launcher.ui import theme as theme_module
 from agent_launcher.ui.background import BackgroundTask, ProgressSignals, deliver, run_task
 from agent_launcher.ui.connections import ConnectionsDialog, quota_warning, split_cleanup
 from agent_launcher.ui.instructions import InstructionsDialog, release_notes_available
-from agent_launcher.ui.text import conversation_usages, label_of, projects_tsv
+from agent_launcher.ui.text import label_of, projects_tsv
+from agent_launcher.ui.watch import WATCH_INTERVAL_S, ConnectionWatch, ConnectionWatchTask
 from agent_launcher.ui.theme import (
     ACCENT_NAMES, DANGER, GREEN, INFO, MENU_SELECTED, MUTED, THEME_NAMES, WARN, CappedScroll, CardGrid, CliButton, DangerMenu, ElidedLabel,
     FlowRow, InfoStrip, NoticeStrip, ReadableCombo, RowsTable, StatusLine, bind_icon, bind_style, icon, label, plural, save_text_file, tone, tone_item,
@@ -585,6 +587,18 @@ class SessionScreenDialog(TextDialog):
         self.refresh()
 
 
+class AllProjectsTask(BackgroundTask):
+    """Leitura das conversas de todos os projetos cadastrados, com o uso de cada uma (`load`: sem argumento -> (pares
+    projeto/conversa, uso por id)), fora da thread da interface: percorre as pastas de conversa e os transcripts."""
+
+    def __init__(self, load):
+        super().__init__()
+        self.load = load
+
+    def outcome(self):
+        return self.load(), ""
+
+
 class ContentSearchTask(BackgroundTask):
     """Busca de texto nas mensagens das conversas (session/conversation_grep.py) fora da thread da interface: lê os
     transcripts. O módulo só entra na memória quando a busca é pedida."""
@@ -618,16 +632,20 @@ class ConversationsDialog(placement.GrowingDialog):
     fora do launcher, para cmd ou para PowerShell (command_for: ID da conversa e shell -> texto), duplo clique ou Retomar.
     "Usar o modelo da conversa" entrega à tela principal os modelos da conversa selecionada (use_model: modelos e ID da
     conversa -> mensagem, ou LauncherError que a janela mostra); sem clicar, a retomada usa o modelo escolhido na tela.
-    A coluna Título abre com largura para TITLE_CHARS caracteres e a mensagem de cópia tem altura reservada: ela não
-    encolhe a tabela, a janela cresce."""
+    A caixa "Todos os projetos" (desligada; só existe com `all_projects`, a função que lê as conversas de todos os projetos:
+    sem argumento -> (pares projeto/conversa, uso por id)) troca a lista pela de todos os projetos, com a coluna Projeto; o
+    filtro, a busca no texto, o filtro de modelo e a prévia valem sobre ela, e `selected_project()` diz de que projeto é a
+    linha selecionada (None com a caixa desligada). A coluna Título abre com largura para TITLE_CHARS caracteres e a
+    mensagem de cópia tem altura reservada: ela não encolhe a tabela, a janela cresce."""
 
     TITLE_COLUMN = 2
+    PROJECT_COLUMN = 6
     TITLE_CHARS = 40
     PREVIEW_HEIGHT = 96
 
     def __init__(self, conversations: list, parent=None, cli_label: str = "", usages: dict | None = None,
                  record=None, verified: bool = False, command_for=None, branch: str | None = None,
-                 can_fork: bool = False, use_model=None):
+                 can_fork: bool = False, use_model=None, all_projects=None):
         super().__init__(parent, QSize(720, 420))
         self.setWindowTitle(f"Conversas do {cli_label}" if cli_label else "Escolher conversa")
         layout = self.body_layout
@@ -637,30 +655,21 @@ class ConversationsDialog(placement.GrowingDialog):
         self.filter.setClearButtonEnabled(True)
         self.filter.setAccessibleName("Filtrar conversas")
         self.filter.textChanged.connect(self.apply_filter)
-        usages = usages or {}
         self.model_filter = ReadableCombo()
         self.model_filter.setAccessibleName("Filtrar conversas por modelo")
         self.model_filter.setToolTip("Mostra só as conversas que usaram o modelo escolhido. A conversa sem transcript legível "
                                      "tem modelo desconhecido e só aparece em Todos os modelos.")
-        self.model_filter.addItem(ALL_MODELS, None)
-        known = sorted({model for found in usages.values() for model in getattr(found, "models", ())})
-        for model in known:
-            self.model_filter.addItem(model, model)
-        self.model_filter.setEnabled(bool(known))
-        self.model_filter.fit_to_items()
         self.model_filter.currentIndexChanged.connect(lambda _index: self.apply_filter(self.filter.text()))
-        self.models_of = {identifier: tuple(getattr(found, "models", ())) for identifier, found in usages.items()}
         filters = QHBoxLayout()
         filters.addWidget(self.filter, 1)
         filters.addWidget(self.model_filter)
         layout.addLayout(filters)
-        self.conversations = conversations
-        self.by_id = {conversation.id: conversation for conversation in conversations}
+        self.own = (conversations, usages or {})
+        self.record, self.verified = record, verified
         self.content_ids: set[str] = set()
         self.content_query: str | None = None
         self.content_task = None
         self.branch = branch
-        self.branch_of = {conversation.id: conversation.branch for conversation in conversations}
         self.branch_check = QCheckBox(f"Só o ramo {branch}" if branch else "Só o ramo do projeto")
         self.branch_check.setToolTip("Mostra só as conversas gravadas neste ramo do projeto; a conversa de um CLI que não grava "
                                      "o ramo fica de fora. O texto do filtro não muda.")
@@ -673,8 +682,17 @@ class ConversationsDialog(placement.GrowingDialog):
         self.content_check.toggled.connect(self.search_content)
         self.filter.installEventFilter(self)
         layout.addWidget(self.content_check)
-        self.table = RowsTable(len(conversations), len(CONVERSATIONS_HEADER))
-        self.table.setHorizontalHeaderLabels(list(CONVERSATIONS_HEADER))
+        self.load_all, self.all_task = all_projects, None
+        self.project_of: dict[str, dict] = {}
+        self.all_check = QCheckBox("Todos os projetos")
+        self.all_check.setToolTip("Lista as conversas de todos os projetos cadastrados (deste CLI), com a coluna Projeto. "
+                                  "Ao retomar uma de outro projeto, o projeto dela é selecionado na tela principal.")
+        self.all_check.setVisible(all_projects is not None)
+        self.all_check.toggled.connect(self.toggle_all_projects)
+        layout.addWidget(self.all_check)
+        header_labels = [*CONVERSATIONS_HEADER, *(["Projeto"] if all_projects else [])]
+        self.table = RowsTable(0, len(header_labels))
+        self.table.setHorizontalHeaderLabels(header_labels)
         self.table.setAccessibleName("Conversas")
         self.table.verticalHeader().hide()
         self.table.setAlternatingRowColors(True)
@@ -684,28 +702,8 @@ class ConversationsDialog(placement.GrowingDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(self.TITLE_COLUMN, QHeaderView.ResizeMode.Stretch)
-        for column in (0, 1, 3, 4, 5):
+        for column in (0, 1, 3, 4, 5, *([self.PROJECT_COLUMN] if all_projects else [])):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        for row, conversation in enumerate(conversations):
-            values = conversation_row(conversation, usages.get(conversation.id), record, verified)
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setData(Qt.ItemDataRole.UserRole, conversation.id)
-                if column == 2:
-                    item.setToolTip(f"{conversation.title}\nID: {conversation.id}")
-                elif column == 4:
-                    warning = window_warning(getattr(usages.get(conversation.id), "context", None), record, verified)
-                    item.setToolTip(warning or "Tokens do último pedido da conversa: o que a retomada carrega.")
-                    if warning:
-                        tone_item(item, WARN)
-                elif column == 5:
-                    item.setToolTip("Estimativa pelo preço que o host informa para cada modelo usado; não é fatura. "
-                                    "Traço: o host não informou o preço de algum modelo, ou o CLI não guarda o uso.")
-                if column >= 3:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(row, column, item)
-        if conversations:
-            self.table.selectRow(0)
         self.table.cellDoubleClicked.connect(lambda *_args: self.accept())
         layout.addWidget(self.table, 1)
         layout.addWidget(label("Fim da conversa selecionada", "muted"))
@@ -767,17 +765,17 @@ class ConversationsDialog(placement.GrowingDialog):
         self.footer_layout.addLayout(copies)
         self.footer_layout.addWidget(self.copied)
         self.footer_layout.addLayout(actions)
+        self.show_conversations(*self.own)
         self.table.itemSelectionChanged.connect(self.load_preview)
         self.table.itemSelectionChanged.connect(self.update_model_button)
-        self.load_preview()
-        self.update_model_button()
 
     def content_floor(self) -> QSize:
         """O piso de largura mais o que a tabela precisa para a coluna Título ter TITLE_CHARS caracteres ao lado das outras
         colunas (que se ajustam ao conteúdo), da barra de rolagem e das margens do diálogo."""
         table, header = self.table, self.table.horizontalHeader()
         others = sum(max(table.sizeHintForColumn(column), header.sectionSizeHint(column))
-                     for column in range(table.columnCount()) if column != self.TITLE_COLUMN)
+                     for column in range(table.columnCount())
+                     if column != self.TITLE_COLUMN and not table.isColumnHidden(column))
         title = self.TITLE_CHARS * table.fontMetrics().averageCharWidth()
         margins = self.MARGINS
         width = others + title + table.verticalScrollBar().sizeHint().width() + 2 * table.frameWidth()
@@ -786,6 +784,94 @@ class ConversationsDialog(placement.GrowingDialog):
     def visible_rows(self) -> list[int]:
         return [row for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)]
 
+    def fill_models(self, usages: dict) -> None:
+        """Os modelos do filtro por modelo são os das conversas de `usages`; volta para Todos os modelos."""
+        known = sorted({model for found in usages.values() for model in getattr(found, "models", ())})
+        self.model_filter.blockSignals(True)
+        self.model_filter.clear()
+        self.model_filter.addItem(ALL_MODELS, None)
+        for model in known:
+            self.model_filter.addItem(model, model)
+        self.model_filter.blockSignals(False)
+        self.model_filter.setEnabled(bool(known))
+        self.model_filter.fit_to_items()
+        self.models_of = {identifier: tuple(getattr(found, "models", ())) for identifier, found in usages.items()}
+
+    def show_conversations(self, conversations: list, usages: dict, projects: list[dict] | None = None) -> None:
+        """Troca a lista da tabela por `conversations` (com `usages` por id e, na lista de todos os projetos, o projeto de
+        cada uma em `projects`): zera a busca no texto e o filtro de modelo, mostra ou esconde a coluna Projeto e seleciona
+        a primeira linha."""
+        self.conversations = conversations
+        self.by_id = {conversation.id: conversation for conversation in conversations}
+        self.branch_of = {conversation.id: conversation.branch for conversation in conversations}
+        self.project_of = {conversation.id: project for conversation, project in zip(conversations, projects)} if projects else {}
+        self.fill_models(usages)
+        table = self.table
+        table.blockSignals(True)
+        table.clearContents()
+        table.setRowCount(len(conversations))
+        for row, conversation in enumerate(conversations):
+            values = conversation_row(conversation, usages.get(conversation.id), self.record, self.verified)
+            if self.load_all:
+                values = (*values, projects[row]["name"] if projects else "")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.ItemDataRole.UserRole, conversation.id)
+                if column == 2:
+                    item.setToolTip(f"{conversation.title}\nID: {conversation.id}")
+                elif column == 4:
+                    warning = window_warning(getattr(usages.get(conversation.id), "context", None), self.record, self.verified)
+                    item.setToolTip(warning or "Tokens do último pedido da conversa: o que a retomada carrega.")
+                    if warning:
+                        tone_item(item, WARN)
+                elif column == 5:
+                    item.setToolTip("Estimativa pelo preço que o host informa para cada modelo usado; não é fatura. "
+                                    "Traço: o host não informou o preço de algum modelo, ou o CLI não guarda o uso.")
+                elif column == self.PROJECT_COLUMN and projects:
+                    item.setToolTip(projects[row]["path"])
+                if 3 <= column < self.PROJECT_COLUMN:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(row, column, item)
+        if self.load_all:
+            table.setColumnHidden(self.PROJECT_COLUMN, not projects)
+        table.clearSelection()
+        if conversations:
+            table.selectRow(0)
+        self.branch_check.setEnabled(not projects)
+        self.search_content()
+        table.blockSignals(False)
+        self.load_preview()
+        self.update_model_button()
+
+    def toggle_all_projects(self, checked: bool) -> None:
+        """Marcada, lê em segundo plano as conversas de todos os projetos e troca a lista por elas; desmarcada, volta à
+        lista do projeto sem ler de novo. A resposta de uma leitura que já foi desfeita é descartada."""
+        self.all_task = None
+        if not checked:
+            self.show_conversations(*self.own)
+            return
+        self.copied.setText("Lendo as conversas de todos os projetos…")
+        task = self.all_task = AllProjectsTask(self.load_all)
+        run_task(task, lambda result, text="": task is self.all_task and self.show_all(result))
+
+    def show_all(self, result) -> None:
+        """Mostra a lista de todos os projetos que chegou; se a leitura falhou, a caixa desmarca e o erro aparece na janela
+        (a lista do projeto não muda)."""
+        self.all_task = None
+        if isinstance(result, Exception):
+            self.all_check.blockSignals(True)
+            self.all_check.setChecked(False)
+            self.all_check.blockSignals(False)
+            self.copied.setText(f"Não foi possível ler as conversas de todos os projetos: {result}")
+            return
+        pairs, usages = result
+        self.show_conversations([item for _, item in pairs], usages, [project for project, _ in pairs])
+        self.copied.setText(f"{plural(len(pairs), 'conversa', 'conversas')} em todos os projetos.")
+
+    def selected_project(self) -> dict | None:
+        """O projeto da conversa selecionada na lista de todos os projetos; None com a caixa desligada ou sem seleção."""
+        return self.project_of.get(self.selected() or "")
+
     def apply_filter(self, text: str) -> None:
         """Esconde as conversas sem o texto na data, no CLI ou no título, as de outro ramo (com a caixa marcada) e as que não
         usaram o modelo escolhido; a seleção vai para uma que continua à vista."""
@@ -793,9 +879,11 @@ class ConversationsDialog(placement.GrowingDialog):
         content = self.content_ids if self.content_check.isChecked() and self.content_query == query else set()
         model = self.model_filter.currentData()
         for row in range(self.table.rowCount()):
-            haystack = " ".join(self.table.item(row, column).text() for column in range(3)).casefold()
+            columns = (0, 1, 2, self.PROJECT_COLUMN) if self.project_of else (0, 1, 2)
+            haystack = " ".join(self.table.item(row, column).text() for column in columns).casefold()
             identifier = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-            other_branch = self.branch_check.isChecked() and self.branch_of.get(identifier) != self.branch
+            other_branch = (self.branch_check.isChecked() and self.branch_check.isEnabled()
+                            and self.branch_of.get(identifier) != self.branch)
             other_model = model is not None and model not in self.models_of.get(identifier, ())
             self.table.setRowHidden(row, other_branch or other_model or (query not in haystack and identifier not in content))
         shown = self.visible_rows()
@@ -891,12 +979,19 @@ class ConversationsDialog(placement.GrowingDialog):
         conversation = self.selected()
         if not conversation or self.command_for is None:
             return
-        copy_command_text(lambda: self.command_for(conversation, shell), shell, self.copied, "Comando de retomada")
+        project = self.selected_project()
+        build = (lambda: self.command_for(conversation, shell, project=project)) if project else \
+            (lambda: self.command_for(conversation, shell))
+        copy_command_text(build, shell, self.copied, "Comando de retomada")
+        if project and self.copied.text().startswith("Comando de retomada copiado"):
+            self.copied.setText(f"{self.copied.text()[:-1]}, com a conexão e o modelo da tela (não os do projeto "
+                                f"{project['name']}).")
 
     def copy(self) -> None:
-        rows = [[self.table.item(row, column).text() for column in range(self.table.columnCount())]
-                for row in self.visible_rows()]
-        QApplication.clipboard().setText(conversations_text(rows))
+        columns = [column for column in range(self.table.columnCount()) if not self.table.isColumnHidden(column)]
+        rows = [[self.table.item(row, column).text() for column in columns] for row in self.visible_rows()]
+        header = [self.table.horizontalHeaderItem(column).text() for column in columns]
+        QApplication.clipboard().setText(conversations_text(rows, header))
         self.copied.setText(f"{plural(len(rows), 'conversa copiada', 'conversas copiadas')}: cole numa planilha, "
                             "cada valor vai para a sua coluna.")
 
@@ -1748,6 +1843,7 @@ PROJECT_PINNED = Qt.ItemDataRole.UserRole + 2
 SESSION_POLL_MS = 1500
 USAGE_PROCESS_TIMEOUT_S = 120
 TOOLS_RECHECK_MIN_S = 30
+TRAY_CLICKS = (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
 TRAY_NOTICE_MS = 10_000 # o Windows mostra o balão por tempo próprio; o ícone fica este tempo para o balão não sumir com ele
 GENERAL_ERROR = "geral"  # origem do erro avulso de uma ação; os erros persistentes têm origem própria
 MODEL_TEST = "teste-modelo"  # origem do rodapé e do erro do teste de modelo com uma chamada real
@@ -1879,6 +1975,7 @@ class LauncherWindow(QMainWindow):
         self.selected_model = None
         self.online = False
         self.refreshing = False
+        self.pending_resume = None
         self.sessions = []
         self.reopening = False
         self.worktree_task = None
@@ -1915,11 +2012,17 @@ class LauncherWindow(QMainWindow):
         self.populate_projects(self.store.data["last_project"])
         self.populate_connections()
         self.tray = None
+        self.tray_menu = None
         self.tray_notified = False
         self.tray_timer = QTimer(self)
         self.tray_timer.setSingleShot(True)
         self.tray_timer.setInterval(TRAY_NOTICE_MS)
         self.tray_timer.timeout.connect(self.release_tray)
+        self.open_projects: set[str] = set()
+        self.watch = ConnectionWatch()
+        self.watch_cache = None
+        self.watching = False
+        self.watch_checked = float("-inf")
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.check_sessions)
         self.watching_sessions = False
@@ -2456,6 +2559,7 @@ class LauncherWindow(QMainWindow):
         registered = keys.sessions()
         for session in registered:
             open_clis.setdefault(session.get("project_id"), []).append(label_of(session.get("cli", "")))
+        self.open_projects = {project for project in open_clis if project}
         for index in range(self.project_list.count()):
             item = self.project_list.item(index)
             text, tip = item.data(PROJECT_TEXT)
@@ -3271,9 +3375,70 @@ class LauncherWindow(QMainWindow):
                                      self.selected_model, bool(self.catalog and self.catalog.verified),
                                      command_for=self.resume_command_for, branch=self.project_branch(),
                                      can_fork="fork" in registry.get(self.cli).CAPABILITIES,
-                                     use_model=self.use_conversation_model)
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected():
+                                     use_model=self.use_conversation_model,
+                                     all_projects=lambda: all_projects_with_usage(self.store, self.cli))
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected():
+            return
+        elsewhere = dialog.selected_project()
+        if elsewhere and elsewhere["id"] != self.project["id"]:
+            self.resume_in_project(elsewhere, dialog.selected(), dialog.fork)
+        else:
             self.launch_session(True, conversation=dialog.selected(), fork=dialog.fork)
+
+    def resume_in_project(self, project: dict, conversation: str, fork: bool) -> None:
+        """Retoma a conversa de outro projeto (escolhida na lista de todos os projetos): seleciona o projeto na tela
+        principal, com o CLI da conversa, e só então retoma, com o modelo que estava escolhido quando o projeto
+        novo não tem um. Se a conexão do projeto é outra, espera o catálogo dela responder (`run_pending_resume`). Recusa, com o motivo, o projeto que não aparece na lista ou cuja conexão não
+        serve o CLI da conversa."""
+        cli = self.cli
+        model = self.selected_model.id if self.selected_model else None
+        self.pending_resume = None
+        self.project_search.clear()
+        item = next((self.project_list.item(row) for row in range(self.project_list.count())
+                     if self.project_list.item(row).data(Qt.ItemDataRole.UserRole) == project["id"]), None)
+        if item is None:
+            self.show_error(f"O projeto {project['name']} não está na lista de projetos.", origin="conversa")
+            return
+        before = self.gateway.connection["id"] if self.gateway else None
+        self.project_list.setCurrentItem(item)
+        if not self.project or self.project["id"] != project["id"]:
+            self.show_error(f"Não foi possível selecionar o projeto {project['name']}.", origin="conversa")
+            return
+        if self.cli != cli:
+            if not (self.gateway and cli in self.gateway.clis):
+                self.show_error(f"A conexão do projeto {project['name']} não serve o {registry.get(cli).LABEL}: a conversa "
+                                "não foi retomada.", origin="conversa")
+                return
+            self.select_cli(cli)
+        self.clear_error("conversa")
+        self.pending_resume = (project["id"], cli, conversation, fork, model)
+        if (self.gateway.connection["id"] if self.gateway else None) == before:
+            self.run_pending_resume()
+
+    def run_pending_resume(self) -> None:
+        """Retoma a conversa que `resume_in_project` deixou pendente, se a tela ainda está no projeto e no CLI dela e o
+        catálogo está pronto; com a conexão fora do ar, ou sem modelo que sirva, mostra o motivo. Só descarta o pedido (sem retomar) quando o
+        usuário já trocou de projeto ou de CLI."""
+        pending, self.pending_resume = self.pending_resume, None
+        if pending is None or self.refreshing:
+            self.pending_resume = pending
+            return
+        project_id, cli, conversation, fork, model = pending
+        if not self.project or self.project["id"] != project_id or self.cli != cli:
+            return
+        if not (self.gateway and self.online):
+            self.show_error("A conversa não foi retomada: a conexão do projeto não está pronta. Verifique a conexão e retome "
+                            "de novo.", origin="conversa")
+            return
+        record = self.catalog.find(model) if model and self.catalog else None
+        if not self.selected_model and record and self.catalog.allows(record, cli):
+            self.show_model(record)
+        if not self.selected_model:
+            self.show_error(f"A conversa não foi retomada: o projeto {self.project['name']} ainda não tem modelo escolhido e "
+                            "o modelo da tela anterior não serve a ele. Escolha um modelo na tela e retome de novo.",
+                            origin="conversa")
+            return
+        self.launch_session(True, conversation=conversation, fork=fork)
 
     def reopen_candidates(self) -> list:
         return reopen.candidates(self.store)
@@ -3317,12 +3482,13 @@ class LauncherWindow(QMainWindow):
         else:
             self.show_info(reopen.describe(results), origin="reabrir")
 
-    def resume_command_for(self, conversation: str, shell: str = "cmd") -> str:
+    def resume_command_for(self, conversation: str, shell: str = "cmd", project: dict | None = None) -> str:
         """O comando que retoma a conversa fora do launcher, com a conexão e o modelo escolhidos na tela, escrito para
-        o `shell` (cmd ou powershell)."""
+        o `shell` (cmd ou powershell). `project`: o projeto da conversa, quando não é o da tela (lista de todos os
+        projetos); a pasta é a dele."""
         if not (self.project and self.gateway and self.selected_model and self.catalog):
             raise LauncherError("Escolha projeto, conexão e modelo para montar o comando.")
-        return resume_command(self.store.home, self.gateway, self.project["path"], self.cli, self.selected_model.id,
+        return resume_command(self.store.home, self.gateway, (project or self.project)["path"], self.cli, self.selected_model.id,
                               self.catalog, conversation, shell)
 
     def use_conversation_model(self, models: tuple[str, ...], conversation: str) -> str:
@@ -3417,6 +3583,7 @@ class LauncherWindow(QMainWindow):
         self.populate_providers()
         self.populate_sources()
         self.populate_models()
+        self.run_pending_resume()
 
     def launch_session(self, resume=False, conversation=None, worktree=None, fork=False):
         if (not self.project or not self.gateway or not self.selected_model or not self.online or self.refreshing
@@ -3556,7 +3723,36 @@ class LauncherWindow(QMainWindow):
             self.set_footer("sessao", message)
             self.notify_session_ended(message)
         self.sync_tray()
+        self.watch_connections()
         self.sync_session_timer(registered)
+
+    def watch_connections(self) -> None:
+        """Com sessão registrada, lê em segundo plano (no máximo uma leitura a cada WATCH_INTERVAL_S, uma por vez) as
+        conexões que as servem e avisa as transições. Sem sessão registrada, esquece o que viu."""
+        if not self.open_projects:
+            self.watch.forget_all()
+            self.watch_cache = None
+            return
+        now = time.monotonic()
+        if self.watching or now - self.watch_checked < WATCH_INTERVAL_S:
+            return
+        self.watching = True
+        self.watch_checked = now
+        run_task(ConnectionWatchTask(self.store.home, self.open_projects, self.watch_cache), self.finish_watch)
+
+    @Slot(object, str)
+    def finish_watch(self, result, _unused="") -> None:
+        """Entrega da leitura na thread da interface: falha vira aviso na faixa (some na leitura seguinte que der certo);
+        leitura que chega depois de a última sessão fechar é descartada."""
+        self.watching = False
+        if isinstance(result, Exception):
+            self.show_warning(f"Não foi possível vigiar as conexões das sessões abertas: {result}", origin="vigia")
+            return
+        self.clear_error("vigia")
+        if not self.open_projects:
+            return
+        self.watch_cache = result
+        self.watch.feed(result, self.show_tray_notice)
 
     def notify_session_ended(self, message: str) -> None:
         """Balão do Windows com a mensagem do rodapé, só com o launcher minimizado ou sem foco: à vista, o rodapé basta."""
@@ -3580,11 +3776,38 @@ class LauncherWindow(QMainWindow):
         wanted = bool(self.sessions) or self.tray_notified
         if wanted and self.tray is None and QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = QSystemTrayIcon(self.windowIcon(), self)
+            self.tray_menu = self.build_tray_menu()
+            self.tray.setContextMenu(self.tray_menu)
+            self.tray.activated.connect(self.tray_clicked)
             self.tray.show()
         elif not wanted and self.tray is not None:
             self.tray.hide()
             self.tray.deleteLater()
-            self.tray = None
+            self.tray_menu.deleteLater()
+            self.tray = self.tray_menu = None
+
+    def build_tray_menu(self) -> QMenu:
+        """Menu do ícone da bandeja: abrir o launcher, reabrir as sessões recentes, escolher a conversa e sair (fecha só a janela; as sessões são processos à parte e seguem abertas)."""
+        menu = QMenu(self)
+        menu.addAction("Abrir o Agent Launcher", lambda: self.show_from_tray())
+        menu.addAction("Reabrir sessões recentes…", lambda: self.show_from_tray(self.reopen_recent_sessions))
+        menu.addAction("Escolher conversa…", lambda: self.show_from_tray(self.choose_conversation))
+        menu.addSeparator()
+        menu.addAction("Sair", lambda: self.close())
+        return menu
+
+    @Slot(QSystemTrayIcon.ActivationReason)
+    def tray_clicked(self, reason) -> None:
+        """Clique ou duplo clique no ícone: traz o launcher para a frente."""
+        if reason in TRAY_CLICKS:
+            self.show_from_tray()
+
+    def show_from_tray(self, then=None) -> None:
+        """Ação explícita do usuário no ícone da bandeja: restaura a janela minimizada e a põe na frente (único caso em que
+        o launcher puxa o foco por conta própria) antes de seguir com `then`, que abre um diálogo da própria janela."""
+        self.bring_to_front()
+        if then is not None:
+            then()
 
     def release_tray(self) -> None:
         """Fim do prazo do aviso: o ícone sai se não há mais sessão aberta."""

@@ -104,7 +104,9 @@ class Store:
     nenhuma, importa os projetos da instalação anterior (launcher-v2, que guardava tudo dentro da pasta instalada).
     O que foi recuperado fica em self.recovered para a interface e o modo texto avisarem."""
 
-    def __init__(self, home: Path | None = None, legacy: list[Path] | None = None):
+    def __init__(self, home: Path | None = None, legacy: list[Path] | None = None, recover: bool = True):
+        """`recover=False` só lê: config.json ausente, vazio ou inválido não aciona a recuperação, que grava, e o
+        erro de leitura sobe. Serve a quem lê de outra thread enquanto a interface segura o Store que grava."""
         self.home = Path(home) if home else data_home()
         self.path = self.home / "config.json"
         self.backups = self.home / "backups"
@@ -117,8 +119,10 @@ class Store:
                 self.data = json.loads(read_text_retrying(self.path))
                 self.validate()
             except (ValueError, TypeError, KeyError, AttributeError, LauncherError) as error:
+                if not recover:
+                    raise LauncherError(f"config.json ilegível: {error}") from error
                 self._restore_from_backup(error)
-        if not self.data["projects"]:
+        if recover and not self.data["projects"]:
             self._recover(legacy_configs() if legacy is None and self.home == DEFAULT_HOME else legacy or [])
 
     def _restore_from_backup(self, error: Exception) -> None:

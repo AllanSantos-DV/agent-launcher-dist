@@ -1,3 +1,5 @@
-# Agent Launcher 1.3.32
+# Agent Launcher 1.3.33
 
-- **Computer Use local com o aplicativo do provedor instalado:** o aplicativo de desktop do provedor grava `SKY_CUA_NATIVE_PIPE` no `config.toml` do usuário, e o Codex mescla essa tabela com a do Launcher. O ajudante tentava então um pipe que só existe no aplicativo e a sessão falhava com `native pipe is unavailable (os error 2)`. A sessão do Launcher agora desliga o pipe nativo, sem tocar no `config.toml` do usuário.
+- **Bandeja:** balão quando a cota da conexão de uma sessão aberta se esgota (e outro quando ela volta), aviso de endpoint local parado com sessão aberta, e clique e menu de contexto no ícone (abrir, reabrir sessões recentes, escolher conversa, sair).
+- **Escolher conversa em todos os projetos:** a janela ganha a caixa "Todos os projetos", desligada por padrão, com coluna Projeto, busca no texto e filtro de modelo; retomar uma conversa de outro projeto seleciona esse projeto na tela principal.
+- **Sessão sem Windows Terminal achado:** o Launcher procura o `wt.exe` em mais lugares e, se ainda assim não o achar, o console separado nasce minimizado e sem ativar, sem roubar o foco do usuário.

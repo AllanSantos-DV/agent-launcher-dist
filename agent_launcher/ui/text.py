@@ -12,7 +12,7 @@ from pathlib import Path
 from agent_launcher import ROOT
 from agent_launcher.domain import profiles, usage
 from agent_launcher.domain.cache import prune_old_versions
-from agent_launcher.domain.conversation_usage import (CONVERSATION_SORTS, conversation_usage, conversations_tsv,
+from agent_launcher.domain.conversation_usage import (CONVERSATION_SORTS, conversations_tsv,
                                                       sort_conversations)
 from agent_launcher.domain.catalog import CLAUDE_FAMILIES, ModelInfo, base_model, order_models, token_label
 from agent_launcher.domain.errors import LauncherError
@@ -25,8 +25,9 @@ from agent_launcher.harnesses.installers import CliInstallError
 from agent_launcher.harnesses import registry
 from agent_launcher.platform import elevated, focus, keys, terminal
 from agent_launcher.session import activity, open_session, reopen
-from agent_launcher.session.conversation_grep import grep_conversations
-from agent_launcher.session.conversations import conversations_for, record_session
+from agent_launcher.session.conversation_search import (all_projects, conversation_usages, found_conversations,
+                                                        narrow_conversations)
+from agent_launcher.session.conversations import record_session
 from agent_launcher.session.plan import quota_notice
 from agent_launcher.session import worktree as worktrees
 from agent_launcher.session.preview import RESUME_SHELLS, plan_command, plan_report, planned, resume_command
@@ -559,38 +560,13 @@ def launch(store: Store, project: dict, gateway: Gateway, cli: str, model: str, 
     return exit_code
 
 
-def found_conversations(store: Store, project: dict, cli: str | None = None) -> list:
-    """Conversas da pasta do projeto nos CLIs de terminal (as deste perfil, se a pasta é compartilhada), mais recente
-    primeiro."""
-    directory = Path(project["path"]).expanduser().resolve()
-    found = []
-    for harness in registry.terminals():
-        if cli is None or harness.ID == cli:
-            found += conversations_for(store.home, harness, directory)
-    return sorted(found, key=lambda item: item.updated, reverse=True)
-
-
-def conversation_usages(home: Path, conversations: list) -> dict:
-    """Custo e contexto de cada conversa da lista (por id), lidos dos transcripts (cache por arquivo)."""
-    cache, tables = usage.FileCache(home), usage.price_table(home)
-    found = {item.id: conversation_usage(home, item.cli, item.id, tables, cache) for item in conversations}
-    cache.save()
-    return found
-
-
 def narrowed_conversations(found: list, search: str = "", grep: str | None = None) -> list:
-    """`found` com o filtro `search` (só as que têm o texto no título, no CLI ou na data: a mesma regra do filtro da janela
-    de conversas) e com `grep` (só as que têm o texto em alguma mensagem; lê os transcripts, e o que os tetos de
-    conversation_grep deixaram sem ler vai como [AVISO] no stderr)."""
-    query = search.strip().casefold()
-    if query:
-        found = [item for item in found if query in " ".join(
-            (item.as_json()["updated"], item.cli, item.title)).casefold()]
-    if grep is not None:
-        found, notes = grep_conversations(found, grep)
-        for note in notes:
-            print(f"[AVISO] {note}", file=sys.stderr)
-    return found
+    """`found` filtrada por `search` e `grep` (ver conversation_search.narrow_conversations); o que os tetos da busca
+    deixaram sem ler vai como [AVISO] no stderr."""
+    kept, notes = narrow_conversations(found, search, grep)
+    for note in notes:
+        print(f"[AVISO] {note}", file=sys.stderr)
+    return kept
 
 
 def filtered_conversations(store: Store, project: dict, cli: str | None = None, search: str = "",
@@ -601,17 +577,12 @@ def filtered_conversations(store: Store, project: dict, cli: str | None = None, 
 
 def all_projects_conversations(store: Store, cli: str | None = None, search: str = "",
                                grep: str | None = None) -> list[tuple[dict, object]]:
-    """(projeto, conversa) de todos os projetos cadastrados, mais recente primeiro, filtradas por `search` e `grep`. O
-    `grep` lê as conversas de todos os projetos numa varredura só: os tetos de conversation_grep valem para o total. A
-    conversa que dois projetos enxergam (pastas que resolvem para a mesma pasta de conversas do CLI) vale uma vez, com o
-    primeiro projeto. As pastas de conversa de cada CLI são varridas uma vez por projeto."""
-    first: dict[tuple[str, str], tuple[dict, object]] = {}
-    for project in store.projects:
-        for item in found_conversations(store, project, cli):
-            first.setdefault((item.cli, item.id), (project, item))
-    pairs = sorted(first.values(), key=lambda pair: pair[1].updated, reverse=True)
-    owner = {id(item): project for project, item in pairs}
-    return [(owner[id(item)], item) for item in narrowed_conversations([item for _, item in pairs], search, grep)]
+    """(projeto, conversa) de todos os projetos (ver conversation_search.all_projects); os avisos da busca vão como [AVISO]
+    no stderr."""
+    pairs, notes = all_projects(store, cli, search, grep)
+    for note in notes:
+        print(f"[AVISO] {note}", file=sys.stderr)
+    return pairs
 
 
 def all_projects_conversations_tsv(store: Store, cli: str | None = None, search: str = "", grep: str | None = None,

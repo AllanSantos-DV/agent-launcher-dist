@@ -11,6 +11,7 @@ Sem Terminal, as sessões abrem em consoles separados (Ctrl+J continua quebrando
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import platform
@@ -69,18 +70,53 @@ def store_alias() -> Path:
     return local / "Microsoft" / "WindowsApps" / "wt.exe"
 
 
-def find(root: Path | None = None) -> str | None:
+APP_PATHS = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\wt.exe"
+PATH_VARIABLES = (("HKCU", "Environment"),
+                  ("HKLM", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+
+
+def _elsewhere(read=None):
+    """Onde o Terminal instalado ainda pode estar quando o PATH e o LOCALAPPDATA do processo não o mostram (PATH
+    reduzido, ambiente de outro app ou de um sandbox): o alias na pasta real do perfil, o App Paths e o PATH gravado
+    no registro (HKCU e HKLM). `read` é o leitor de registro (injetável nos testes)."""
+    if read is None and os.name != "nt":
+        return
+    read = read or _registry_reader()
+    yield Path.home() / "AppData" / "Local" / "Microsoft" / "WindowsApps" / "wt.exe"
+    for hive in ("HKCU", "HKLM"):
+        registered = read(hive, APP_PATHS, "")
+        if isinstance(registered, str) and registered.strip():
+            candidate = Path(os.path.expandvars(registered.strip().strip('"')))
+            if candidate.is_absolute():
+                yield candidate
+    for hive, key in PATH_VARIABLES:
+        value = read(hive, key, "Path")
+        for folder in (value.split(";") if isinstance(value, str) else ()):
+            directory = Path(os.path.expandvars(folder.strip().strip('"'))) if folder.strip() else None
+            if directory is not None and directory.is_absolute():
+                yield directory / "wt.exe"
+
+
+def installed(read=None) -> str | None:
+    """wt.exe do Windows Terminal instalado (PATH, alias da Store, depois os lugares de _elsewhere); None se não há."""
+    found = shutil.which("wt.exe")
+    if found:
+        return found
+    for candidate in itertools.chain((store_alias(),), _elsewhere(read)):
+        if os.path.lexists(candidate):  # o alias é um reparse point; lexists não depende de segui-lo
+            return str(candidate)
+    return None
+
+
+def find(root: Path | None = None, read=None) -> str | None:
     """wt.exe a usar: o do Windows Terminal instalado; senão a cópia portátil desta instalação.
 
     Não depende só do PATH: um processo aberto por outro com PATH reduzido (serviço, agendador, outro app) não vê
     a pasta WindowsApps e concluía que o Terminal faltava, abrindo as sessões em consoles separados.
     """
-    installed = shutil.which("wt.exe")
-    if installed:
-        return installed
-    alias = store_alias()
-    if os.path.lexists(alias):  # o alias é um reparse point; lexists não depende de segui-lo
-        return str(alias)
+    found = installed(read)
+    if found:
+        return found
     if root is not None:
         portable = portable_dir(root) / "wt.exe"
         if portable.is_file():
@@ -303,7 +339,7 @@ def update_portable(root: Path, check=latest_zip, install=install_portable, stam
     """Atualiza a cópia portátil (a única que o launcher mantém: a da Store ou do winget o Windows atualiza). Devolve o
     que fez ("atualizado para X", "adiada: em uso") ou None quando não havia o que fazer. No máximo uma consulta por
     UPDATE_CHECK_INTERVAL_S; consulta ou download que falham levantam TerminalError (a cópia atual segue intacta)."""
-    if not (portable_dir(root) / "wt.exe").is_file() or shutil.which("wt.exe") or os.path.lexists(store_alias()):
+    if not (portable_dir(root) / "wt.exe").is_file() or installed():
         return None
     if stamp is None:
         from version import data_home

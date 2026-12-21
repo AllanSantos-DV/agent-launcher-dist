@@ -213,6 +213,7 @@ def _adopt(home: Path, connection_id: str, port: int) -> None:
 def ensure_running(home: Path, connection_id: str, timeout: float = 15) -> int:
     """Sobe o supervisor do endpoint da conexão se o endpoint não responde; devolve a porta. Processo oculto, desligado
     deste. Se o endpoint não responder no prazo, o supervisor que subiu é parado: nada fica insistindo às escondidas."""
+    _stop_marker(home, connection_id).unlink(missing_ok=True)
     try:
         refresh_autostart(home, connection_id)
     except OSError as error:  # o endpoint sobe mesmo assim; o registro fica como estava
@@ -256,9 +257,22 @@ def _wait_released(port: int, timeout: float) -> bool:
     return True
 
 
+def _stop_marker(home: Path, connection_id: str) -> Path:
+    return Path(home) / f"endpoint-parado-{connection_id}"
+
+
+def stopped_on_purpose(home: Path, connection_id: str) -> bool:
+    """O endpoint foi parado por `stop` e não subiu de novo desde então: parada deliberada, não queda."""
+    return _stop_marker(home, connection_id).exists()
+
+
 def stop(home: Path, connection_id: str, timeout: float = 5) -> bool:
     """Para o endpoint da conexão e o supervisor dele (que, parado só o endpoint, o religaria). True se o endpoint
     respondia e agora não responde."""
+    try:
+        _stop_marker(home, connection_id).write_text("", encoding="utf-8")
+    except OSError:
+        pass
     port = port_for(home, connection_id, reserve=False)
     supervised = supervisor.request_stop(home, connection_id)
     if _free(port) or not _same(health(port), home, connection_id):
@@ -368,6 +382,7 @@ def status(home: Path, connections: list[dict]) -> list[dict]:
         result.append({"connection": connection["name"], "port": port, "running": bool(current),
                        "url": f"http://127.0.0.1:{port}/v1" if port else None,
                        "requests": (current or {}).get("requests"), "autostart": autostart_enabled(connection["id"], home),
+                       "stopped": stopped_on_purpose(home, connection["id"]),
                        "autostart_stale": autostart_stale(connection["id"], home)})
     return result
 
