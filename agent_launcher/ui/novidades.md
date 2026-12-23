@@ -1,3 +1,4 @@
-# Agent Launcher 1.3.34
+# Agent Launcher 1.3.35
 
-- **Prévia da conversa legível:** o painel "Fim da conversa selecionada" da janela Escolher conversa mostrava texto escuro sobre fundo escuro no Windows em modo escuro; agora tem fundo claro e tinta própria, como as outras caixas de texto.
+- **Pré-checagem de sessão:** `launcher verify --project P --cli C --model M` confere pasta, destino, ferramenta instalada e conexão, imprime JSON e sai com 0 ou 1, sem abrir janela.
+- **Ajuda do Computer Use:** a página passa a trazer a regra de proxy para `raw.githubusercontent.com` (negar na porta 443) e as garantias que ela pressupõe.

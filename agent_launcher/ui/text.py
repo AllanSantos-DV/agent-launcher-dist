@@ -24,7 +24,7 @@ from agent_launcher.harnesses import installers as clis
 from agent_launcher.harnesses.installers import CliInstallError
 from agent_launcher.harnesses import registry
 from agent_launcher.platform import elevated, focus, keys, terminal
-from agent_launcher.session import activity, open_session, reopen
+from agent_launcher.session import activity, open_session, precheck, reopen
 from agent_launcher.session.conversation_search import (all_projects, conversation_usages, found_conversations,
                                                         narrow_conversations)
 from agent_launcher.session.conversations import record_session
@@ -1642,6 +1642,12 @@ def parser() -> argparse.ArgumentParser:
     recent.add_argument("--dry-run", action="store_true",
                         help="Com --reopen: só listar o que abriria, em JSON (linhas sem conversa identificada vêm com o motivo)")
     open_session.add_parser(commands)
+    verify = commands.add_parser("verify", help="Pré-checar uma sessão sem abrir janela: JSON com as checagens; código 1 "
+                                                "se alguma falhar")
+    verify.add_argument("--project", required=True, help="Nome, ID ou caminho de projeto cadastrado")
+    verify.add_argument("--connection", help="Nome ou ID; omitido usa a última do projeto ou a padrão")
+    verify.add_argument("--cli", choices=destinations(), required=True)
+    verify.add_argument("--model", required=True, help="ID completo do modelo")
     session = commands.add_parser("launch", help="Iniciar um CLI no terminal atual (ou abrir VS Code / Copilot app)")
     session.add_argument("--project", help="Nome, ID ou caminho de projeto cadastrado; omitido usa a pasta atual")
     session.add_argument("--connection", help="Nome ou ID; omitido usa a última do projeto ou a padrão")
@@ -1664,6 +1670,16 @@ def parser() -> argparse.ArgumentParser:
                               "<projeto>.worktrees/NOME, branch launcher/NOME, criado se não existir e reaproveitado se "
                               "já existe; sem NOME, sessao-AAAAMMDD-HHMMSS. Nunca remove nada (git worktree remove)")
     return result
+
+
+def verify_command(store: Store, options) -> int:
+    """`verify`: imprime o relatório de `precheck` em JSON; código 0 só com todas as checagens passando."""
+    try:
+        report = precheck.precheck(store, store.find(options.project), options.connection, options.cli, options.model)
+    except LauncherError as error:
+        report = precheck.failed(error)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["ok"] else 1
 
 
 def describe_cli_version(found: dict) -> str:
@@ -1944,6 +1960,8 @@ def main(arguments: list[str] | None = None) -> int:
             except updater.UpdateError as error:
                 print(f"Atualização falhou: {error}")
                 return 1
+        elif options.action == "verify":
+            return verify_command(store, options)
         elif options.action == "launch":
             project, added = resolve_project(store, options)
             gateway = Gateway.for_project(store, project, options.connection)
