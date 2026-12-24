@@ -15,6 +15,7 @@ import contextlib
 import http.client
 import http.server
 import json
+import os
 import socket
 import threading
 import urllib.parse
@@ -63,10 +64,16 @@ class Policy:
     @staticmethod
     def host_of(url: str) -> str:
         """Host em minúsculas de uma URL http(s); BadSiteUrl se não há."""
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise BadSiteUrl(f"site_url precisa ser uma URL http(s) com host; veio {url[:80]!r}.")
-        return parts.hostname.lower()
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname if parts.scheme in ("http", "https") else None
+        except ValueError:
+            host = None
+        if not host:
+            # Sem ecoar a URL: ela pode trazer caminho, query e credencial, e esta mensagem vai para o registro,
+            # para a resposta ao plugin e para o diagnóstico — nenhum dos três precisa da URL, só do motivo.
+            raise BadSiteUrl("site_url precisa ser uma URL http(s) com host.")
+        return host.lower()
 
     @staticmethod
     def _matches(host: str, entries: tuple[str, ...]) -> str:
@@ -91,8 +98,12 @@ class Lifecycle(computer_use.Lifecycle):
 
 
 def listen(port: int = 0) -> socket.socket:
-    """Soquete de escuta só em loopback. Sem `SO_REUSEADDR`: no Windows ele deixaria outro processo ocupar a mesma porta."""
+    """Soquete de escuta só em loopback. Sem `SO_REUSEADDR` no Windows (ele deixaria outro processo ocupar a mesma
+    porta); no POSIX ele é preciso para o respondedor voltar à mesma porta depois de uma queda, com a conexão
+    anterior em TIME_WAIT — sem ele o rebind falha e a regra de hosts morre no meio da sessão."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name != "nt":
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         listener.bind((LOOPBACK, port))
         listener.listen(BACKLOG)
@@ -128,9 +139,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except BadSiteUrl as error:
             status, body = _error(400, "bad_site_url", str(error))
             return self._reply(status, body, f"GET {parts.path} -> 400 {error}")
-        shown = urllib.parse.urlunsplit(urllib.parse.urlsplit(site_url)._replace(query="", fragment=""))
+        # Registro só com o host: caminho e query da página visitada não vão para o log (podem trazer token e
+        # dado corporativo), e a decisão de hosts só depende do host.
+        host = urllib.parse.urlsplit(site_url).hostname or ""
         status, body = _json(200, DENIED if reason else PERMISSIVE)
-        self._reply(status, body, f"GET {parts.path} {shown} -> {'negado: ' + reason if reason else 'permitido'}")
+        self._reply(status, body, f"GET {parts.path} host={host} -> {'negado: ' + reason if reason else 'permitido'}")
 
     def _refuse(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
@@ -338,6 +351,14 @@ def start(plan, lifecycle: Lifecycle | None = None, make_listener=listen, delays
                             f"não vá ao provedor. {PROVIDER_ACTION}")
     check.responder = responder
     plan.environment[VARIABLE] = responder.url
+    # O respondedor é loopback: se o proxy corporativo capturasse 127.0.0.1, a consulta sairia da máquina (ou
+    # morreria no proxy). `NO_PROXY`/`no_proxy` ganham o loopback sem perder o que já tinha; o proxy em si e a
+    # CA corporativa seguem como o ambiente os definiu — o Launcher não contorna a política da empresa.
+    bypass = ",".join(plan.environment.get(name, "") for name in ("NO_PROXY", "no_proxy"))
+    merged = ",".join(dict.fromkeys([value.strip() for value in bypass.split(",") if value.strip()]
+                                     + ["127.0.0.1", "localhost", "::1"]))
+    plan.environment["NO_PROXY"] = merged
+    plan.environment["no_proxy"] = merged
     rules = "" if not (check.allow or check.deny) else (
         f" Permitidos: {', '.join(check.allow) or 'todos'}; negados: {', '.join(check.deny) or 'nenhum'}.")
     lifecycle.event("pronto", f"as URLs do Browser Use são verificadas só nesta máquina, em {responder.url}.{rules}",

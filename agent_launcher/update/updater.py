@@ -343,15 +343,24 @@ def check_in_background(root: Path = ROOT, enabled: bool = True, stamp: Path | N
 
 
 def background_main() -> int:
-    """updater.py --background da raiz (processo oculto disparado por check_in_background)."""
+    """updater.py --background da raiz (processo oculto disparado por check_in_background). Depois da atualização, sem
+    interface aberta, avisa por toast a versão aplicada e o teto de gasto (background_notices); o update.log guarda uma
+    linha só, com o resultado da atualização e o que os avisos tiveram a dizer."""
+    from agent_launcher.update import background_notices  # antes de update(): depois dela os arquivos já são os da versão nova
+    installed_version = None
     try:
         notes: list[str] = []
         installed_version = update(ROOT, log=notes.append)
-        record((f"Atualizado em segundo plano para {installed_version}." if installed_version
-                else f"Verificação em segundo plano: {VERSION} já é a mais recente (ou outra atualização em andamento).")
-               + "".join(f" {note}" for note in notes if "Trava" in note))
+        message = ((f"Atualizado em segundo plano para {installed_version}." if installed_version
+                    else f"Verificação em segundo plano: {VERSION} já é a mais recente (ou outra atualização em andamento).")
+                   + "".join(f" {note}" for note in notes if "Trava" in note))
     except UpdateError as error:
-        record(f"Atualização em segundo plano falhou: {error}")
+        message = f"Atualização em segundo plano falhou: {error}"
     except Exception as error:  # processo oculto: sem isto morreria sem deixar rastro no update.log
-        record(f"Atualização em segundo plano falhou: {type(error).__name__}: {error}")
+        message = f"Atualização em segundo plano falhou: {type(error).__name__}: {error}"
+    try:
+        message += "".join(f" {note}" for note in background_notices.run(data_home(), installed_version))
+    except Exception as error:  # idem: o aviso nunca apaga o resultado da atualização do update.log
+        message += f" Avisos em segundo plano falharam: {type(error).__name__}: {error}"
+    record(message)
     return 0

@@ -15,9 +15,15 @@ from typing import Callable
 
 ACK_SECONDS = 15
 ERROR_ALREADY_EXISTS, WAIT_OBJECT_0, INFINITE = 183, 0, 0xFFFFFFFF
+ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED, SYNCHRONIZE = 2, 5, 0x00100000
 LOG_FILE = "instancia.log"
 ASFW_ANY = 0xFFFFFFFF
 REQUEST_FILE = "instancia-pedido.json"
+
+
+def _object_name(home: Path, kind: str) -> str:
+    digest = hashlib.sha256(str(Path(home).resolve()).lower().encode()).hexdigest()[:16]
+    return f"Local\\AgentLauncher-{digest}-{kind}"
 
 
 def _win32():
@@ -28,6 +34,8 @@ def _win32():
     kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     for name in ("SetEvent", "ResetEvent", "CloseHandle", "ReleaseMutex"):
         getattr(kernel, name).argtypes = [wintypes.HANDLE]
+    kernel.OpenMutexW.restype = wintypes.HANDLE
+    kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     return kernel
@@ -37,9 +45,8 @@ class Instance:
     """O dono de uma pasta de dados: quem pega o mutex atende os pedidos da segunda instância."""
 
     def __init__(self, home: Path):
-        digest = hashlib.sha256(str(Path(home).resolve()).lower().encode()).hexdigest()[:16]
         self.home = Path(home)
-        self._names = {kind: f"Local\\AgentLauncher-{digest}-{kind}" for kind in ("mutex", "request", "ack", "forward")}
+        self._names = {kind: _object_name(home, kind) for kind in ("mutex", "request", "ack", "forward")}
         self._kernel = _win32()
         self._mutex = None
         self._request = self._checked(self._kernel.CreateEventW(None, False, False, self._names["request"]), "request")
@@ -103,6 +110,23 @@ class Instance:
         except (OSError, ValueError):
             return {}
         return request if isinstance(request, dict) else {}
+
+
+def window_open(home: Path) -> bool:
+    """Há uma interface aberta nesta pasta de dados? Só abre o mutex nomeado que ela segura, sem pegá-lo nem criar nada,
+    então não atrapalha uma interface que esteja abrindo. Recusa por permissão também vale como aberta (ela roda
+    elevada); qualquer outro erro do Windows levanta OSError."""
+    kernel = _win32()
+    handle = kernel.OpenMutexW(SYNCHRONIZE, False, _object_name(home, "mutex"))
+    if handle:
+        kernel.CloseHandle(handle)
+        return True
+    error = ctypes.get_last_error()
+    if error == ERROR_FILE_NOT_FOUND:
+        return False
+    if error == ERROR_ACCESS_DENIED:
+        return True
+    raise OSError(error, f"Não foi possível conferir se a interface está aberta: {ctypes.FormatError(error)}")
 
 
 def import_request(arguments: list[str]) -> dict:

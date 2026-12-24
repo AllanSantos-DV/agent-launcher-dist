@@ -19,6 +19,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from agent_launcher.domain.files import replace_retrying
+from agent_launcher.platform.processes import created_at
 
 SESSIONS_DIR = Path.home() / ".cli-launcher" / "sessions"
 KEY_DELAY = 0.05  # entre uma tecla e outra: o CLI lê cada uma como um evento separado
@@ -82,15 +83,6 @@ PID_REUSE_TOLERANCE_S = 5  # a sessão se registra segundos depois de o processo
 
 # ---- registro das sessões abertas -------------------------------------------------------------------------------
 
-def _created_at(handle) -> float | None:
-    """Instante (epoch) em que o processo foi criado; None se o Windows não informa."""
-    created, ignored = wintypes.FILETIME(), wintypes.FILETIME()
-    if not ctypes.windll.kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(ignored),
-                                                  ctypes.byref(ignored), ctypes.byref(ignored)):
-        return None
-    return ((created.dwHighDateTime << 32) | created.dwLowDateTime) / 1e7 - 11644473600
-
-
 def alive(pid: int, registered_at: float | None = None) -> bool:
     """O processo `pid` roda. Com `registered_at` (quando a sessão foi registrada), um processo criado depois disso é
     outro que herdou o mesmo PID: o registro é da sessão que já morreu."""
@@ -101,7 +93,7 @@ def alive(pid: int, registered_at: float | None = None) -> bool:
         code = wintypes.DWORD()
         if not (ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259):
             return False
-        created = _created_at(handle)
+        created = created_at(handle)
         return registered_at is None or created is None or created <= registered_at + PID_REUSE_TOLERANCE_S
     finally:
         ctypes.windll.kernel32.CloseHandle(handle)

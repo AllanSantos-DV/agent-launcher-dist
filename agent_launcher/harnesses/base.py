@@ -171,6 +171,7 @@ class Harness:
     SCRUB_PREFIXES: tuple = ()
     EXECUTABLE = ""                 # nome no PATH
     ENDPOINT_SESSIONS = False       # a sessão pode apontar para o endpoint local da conexão (preferência por conexão)
+    ENDPOINT_REQUIRED = False       # a sessão só funciona pelo endpoint local (ignora a preferência da conexão)
 
     # Instalação
 

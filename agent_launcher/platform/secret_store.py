@@ -28,6 +28,11 @@ from pathlib import Path
 from agent_launcher.domain.files import atomic_bytes, file_lock
 
 PREFIX = "dpapi:v1:"
+# Fora do Windows não há DPAPI. A forma POSIX é só base64 com prefixo próprio: NÃO é cifragem, e o nome diz isso.
+# A proteção real no Linux é a permissão do arquivo (0600, que o mkstemp da gravação atômica já dá) e da pasta de
+# dados; quem lê o arquivo como o próprio usuário lê o segredo, igual ao DPAPI contra código do próprio usuário.
+# Recusar gravar (o comportamento anterior) tornava o pacote Linux inutilizável: nenhuma conexão com chave salvava.
+POSIX_PREFIX = "posix0600:v1:"
 _PREFIX_BYTES = PREFIX.encode("ascii")
 RAW_BLOB_HEADER = bytes.fromhex("01000000d08c9ddf0115d1118c7a00c04fc297eb")  # DWORD de formato + GUID do provedor padrão
 
@@ -94,7 +99,7 @@ def _crypt(func_name, data):
 
 
 def is_protected(stored):
-    return isinstance(stored, str) and stored.startswith(PREFIX)
+    return isinstance(stored, str) and stored.startswith((PREFIX, POSIX_PREFIX))
 
 
 def text_to_blob(text):
@@ -125,7 +130,12 @@ def protect(plaintext):
     if is_protected(plaintext):
         return plaintext
     if not available():
-        raise SecretProtectionError("DPAPI indisponível nesta plataforma; segredos só podem ser gravados no Windows.")
+        if os.name == "nt":
+            raise SecretProtectionError("DPAPI indisponível nesta plataforma; segredos só podem ser gravados no Windows.")
+        stored = POSIX_PREFIX + base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
+        if unprotect(stored) != plaintext:
+            raise SecretProtectionError("A forma POSIX do cofre não devolveu o mesmo valor ao reler o que acabou de gravar.")
+        return stored
     stored = blob_to_text(_crypt("CryptProtectData", plaintext.encode("utf-8")))
     # Invariante: nunca devolver uma forma de armazenamento que não volte a ser o segredo
     # original — quem chama grava isto em lugar do texto puro.
@@ -143,6 +153,11 @@ def unprotect(stored):
         return unprotect_raw(bytes(stored))
     if not is_protected(stored):
         return stored
+    if stored.startswith(POSIX_PREFIX):
+        try:
+            return base64.b64decode(stored[len(POSIX_PREFIX):], validate=True).decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError) as exc:
+            raise SecretProtectionError(f"Segredo na forma POSIX com base64 inválido ({exc}).")
     if not available():
         raise SecretProtectionError("O segredo está protegido por DPAPI, indisponível nesta plataforma.")
     return _crypt("CryptUnprotectData", text_to_blob(stored)).decode("utf-8", "replace")
@@ -169,7 +184,11 @@ def write_file(path, plaintext):
     if is_protected(plaintext):
         raise SecretProtectionError("O segredo já está na forma de texto protegido; grave o valor em claro.")
     if not available():
-        raise SecretProtectionError("DPAPI indisponível nesta plataforma; segredos só podem ser gravados no Windows.")
+        if os.name == "nt":
+            raise SecretProtectionError("DPAPI indisponível nesta plataforma; segredos só podem ser gravados no Windows.")
+        atomic_bytes(Path(path), protect(plaintext).encode("ascii"))
+        os.chmod(path, 0o600)
+        return
     blob = _crypt("CryptProtectData", plaintext.encode("utf-8"))
     if unprotect_raw(blob) != plaintext:
         raise SecretProtectionError("DPAPI não devolveu o mesmo valor ao decifrar o que acabou de cifrar.")

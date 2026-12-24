@@ -227,6 +227,15 @@ def merge_records(available: list, metadata: list) -> list[ModelInfo]:
             return False
         return True if values and all(value is True for value in values) else None
 
+    def routable(rows: list[dict], key: str) -> bool | None:
+        """Ferramentas/Responses entre implantações do mesmo id: uma que diz sim e outra que diz não é
+        divergência do host (ex.: gcp.gemini-4-* com implantação vertex_ai com ferramentas e gemini sem),
+        não ausência — vira desconhecido e o modelo continua listado; só some quando todas dizem não."""
+        values = [row.get(key) for row in rows]
+        if any(value is True for value in values) and any(value is False for value in values):
+            return None
+        return capability(rows, key)
+
     def cost(rows: list[dict], key: str) -> float | None:
         values = [value for value in (price(row.get(key)) for row in rows) if value is not None]
         return max(values) if values else None  # implantações com preços diferentes: a estimativa fica pela mais cara
@@ -246,17 +255,19 @@ def merge_records(available: list, metadata: list) -> list[ModelInfo]:
         modes = {row.get("mode") for row in rows if isinstance(row.get("mode"), str)}
         mode = None
         if modes:
-            mode = next(iter(modes)) if len(modes) == 1 else "incompatible"
+            # Implantação de conversa entre outras (ex.: chat + other no mesmo id do tenant) não esconde o modelo.
+            mode = next((known for known in ("chat", "responses") if known in modes),
+                        next(iter(modes)) if len(modes) == 1 else "incompatible")
             if mode not in ("chat", "responses", "incompatible"):
                 mode = "other"
-        responses = capability(rows, "supports_responses_api")
+        responses = routable(rows, "supports_responses_api")
         if mode == "responses" and responses is None:
             responses = True
         deployments = tuple(deployment(row) for row in rows)
         sources = {item.source for item in deployments}
         records.append(ModelInfo(
             identifier, mode, minimum(rows, "max_input_tokens"), minimum(rows, "max_output_tokens"),
-            capability(rows, "supports_function_calling"), responses,
+            routable(rows, "supports_function_calling"), responses,
             *(cost(rows, key) for key in PRICES),
             vision=capability(rows, "supports_vision"), audio_input=capability(rows, "supports_audio_input"),
             video_input=capability(rows, "supports_video_input"),
@@ -394,6 +405,28 @@ class Catalog:
 def media_states(record: ModelInfo) -> tuple[tuple[str, bool | None], ...]:
     """Visão, áudio e vídeo do modelo, na ordem em que a lista os mostra."""
     return (("visão", record.vision), ("áudio", record.audio_input), ("vídeo", record.video_input))
+
+
+MEDIA_COLUMNS = (("vision", "Visão", "vision"), ("audio_input", "Áudio", "audio"), ("video_input", "Vídeo", "video"))
+
+
+def provider_name(provider: str) -> str:
+    """O nome do provedor como a lista de modelos o mostra."""
+    return {"bedrock.anthropic": "Bedrock", "vertex_ai.anthropic": "Vertex"}.get(provider, provider or "Direto")
+
+
+def models_text(records: list, catalog) -> str:
+    """A lista de modelos separada por tabulação: colada numa planilha, cada valor cai na sua coluna. A coluna Fonte só
+    entra quando o conector do catálogo declara fontes."""
+    with_source = catalog.segregates_sources
+    lines = ["\t".join(["Modelo", "Provider", *(["Fonte"] if with_source else []), "Entrada", "Saída",
+                        "Preço (US$ por 1M, entrada/saída)", *(title for _, title, _ in MEDIA_COLUMNS)])]
+    for record in records:
+        states = ["—" if state is None else "sim" if state else "não" for _title, state in media_states(record)]
+        output = "—" if record.max_output_tokens is None else token_label(record.max_output_tokens)
+        lines.append("\t".join([record.id, provider_name(record.provider), *([record.source or ""] if with_source else []),
+                                 token_label(record.max_input_tokens), output, price_label(record) or "—", *states]))
+    return "\n".join(lines)
 
 
 def codex_context(record: ModelInfo, verified: bool) -> tuple[int | None, int | None]:

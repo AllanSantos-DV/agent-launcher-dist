@@ -30,6 +30,8 @@ Interface gráfica Windows (PySide6) e modo texto (biblioteca padrão). Para Win
   demanda, pelo cartão dela na tela, por usuário e sem admin. O Codex precisa de um host com a API **Responses**: ele
   não aceita `/chat/completions`.
 
+No Linux há o pacote do modo texto (`linux/install.sh`, sem sudo; `python3 linux/pack.py` monta o `.tar.gz` e recusa arquivo de Windows): perfis, conexões, projetos, modelos, `status` e `contract` funcionam; interface gráfica, Windows Terminal e Computer Use local são do Windows. Veja `linux/README.md`.
+
 ## Instalar
 
 ```powershell
@@ -764,6 +766,8 @@ caminho.
 launcher                       # menu de texto
 launcher doctor                # ferramentas + todas as conexões, sem gerar tokens (nenhuma ferramenta é normal)
 launcher doctor --json         # as mesmas verificações em JSON: nome, estado (ok, aviso ou erro) e mensagem, mais o campo ok
+                              # o doctor também lista os conectores do usuário que não carregaram e avisa quando o cofre de chaves não cifra
+launcher contract              # contrato público versionado (JSON) para orquestradores: comandos estáveis de perfis, projetos, modelos, sessões e status, sem segredos (docs/contrato-orquestrador.md)
 launcher projects add "C:\meus projetos\app" --name "Meu app"
 launcher projects edit "Meu app" --name "App" --path "D:\app"   # só o cadastro muda
 launcher projects import "C:\caminho\config.json"   # só nomes e caminhos
@@ -778,6 +782,7 @@ launcher models --source "Azure Foundry" # só modelos dessa fonte, com o nome q
 launcher models --capability vision --capability audio   # só os que confirmam as capacidades (vision, audio, video, tools; a mesma regra do endpoint)
 launcher models --json                   # os itens do /v1/models do endpoint local (com a fonte, quando o conector declara)
 launcher models --sort context           # a ordem do "Ordenar" da interface: name (família e versão mais nova primeiro), context (maior entrada primeiro) ou price (menor preço primeiro); o que o host não informou vai para o fim, em texto e em --json
+launcher models --tsv                    # em vez da lista, a tabela em tabulação do “Copiar lista” da janela de modelos (traço no que o conector não informou); aceita --source, --capability, --search, --cli e --sort; o status vai para o stderr; não combina com --json
 launcher models test openai/gpt-6 --connection OpenRouter [--yes]   # chamada real de 1 token, opt-in: sem --yes só mostra o custo em tokens e o preço ("sem preço" quando o host não informou) e não envia nada (código 2); com --yes (ou "s" no console) chama pelo endpoint local, entra no uso do mês e imprime OK com latência e tokens do host, ou o erro real (código 1)
 launcher launch --project "Meu app" --connection OpenRouter --cli codex --model "openai/gpt-6" --dry-run
 launcher launch --project "Meu app" --resume
@@ -793,6 +798,8 @@ launcher conversations --grep "erro de cache"   # só as conversas com o texto e
 launcher conversations --grep "erro de cache" --all-projects   # a mesma busca em todos os projetos cadastrados (não só num); a saída ganha o projeto de cada conversa (coluna Projeto no --tsv, chave project no JSON) e os tetos de 30 s e 64 MiB valem para a varredura inteira; sem --grep é recusado, e não combina com --project, --add-here nem --command
 launcher conversations --tsv --sort custo   # ordem das linhas do --tsv: recente (a de sempre), custo (maior custo estimado primeiro) ou contexto (maior contexto usado primeiro); o que não se sabe vai para o fim e o empate fica do mais recente; sem --tsv ou com --command é recusado
 launcher conversations --tsv             # em vez do JSON, o texto do "Copiar lista" da janela de conversas: tabulação, traço no custo desconhecido (não combina com --command); ganha a coluna final Ramo (traço no que não se sabe) só quando alguma conversa da lista tem ramo gravado
+launcher conversations --preview 1    # em vez da lista, a prévia do fim da conversa (a da janela “Escolher conversa”); ID ou posição (1 é a mais recente); só Claude Code, Codex e Copilot CLI; não combina com --command, --tsv, --sort nem --search
+launcher novidades                       # a nota “O que mudou” da versão instalada (só o pacote instalado a traz); não marca a versão como vista
 launcher sessions --reopen --dry-run [--hours 48]   # JSON do que reabriria (padrão 24 h): projeto, CLI, conversa, e o motivo da linha que não abre
 launcher sessions --reopen [--hours 48]   # reabre todas as que têm conversa identificada, como abas em segundo plano; código 1 se alguma aba falhar
 launcher conversations --project "Meu app" --command 1 --model "vertex_ai.anthropic.claude-opus-5-5"   # comando do cmd que retoma a conversa 1 (ou o ID), sem a chave

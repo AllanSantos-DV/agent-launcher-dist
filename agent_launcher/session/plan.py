@@ -93,8 +93,10 @@ class LaunchContext:
 
 
 def uses_endpoint(gateway, harness) -> bool:
-    """A conexão pede as sessões de terminal pelo endpoint local e o adaptador as aceita?"""
-    return harness.endpoint_serves(gateway) and gateway.store.endpoint_sessions_of(gateway.connection)
+    """A sessão vai pelo endpoint local? Vale a preferência da conexão, salvo destino que só funciona por ele
+    (`ENDPOINT_REQUIRED`, o Antigravity: limite de 32 modelos e assinatura de pensamento do Gemini)."""
+    return harness.endpoint_serves(gateway) and (harness.ENDPOINT_REQUIRED
+                                                  or gateway.store.endpoint_sessions_of(gateway.connection))
 
 
 def endpoint_route(gateway, harness) -> EndpointRoute | None:

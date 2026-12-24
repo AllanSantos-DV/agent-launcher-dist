@@ -70,9 +70,12 @@ def stop_tree(process: subprocess.Popen) -> None:
 
 
 def kill_tree(pid: int) -> None:
-    """taskkill da árvore do pid (Windows)."""
-    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    """Encerra o pid e os descendentes dele, um a um: o `taskkill /T` monta a árvore pela tabela pai→filho sem conferir a
+    data de criação e levaria um processo alheio que herdou o número de um pai morto."""
+    victims = [pid, *descendants(pid)]
+    for victim in victims:
+        subprocess.run(["taskkill", "/PID", str(victim), "/F"], capture_output=True, stdin=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def free_port() -> int:

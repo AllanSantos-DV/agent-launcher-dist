@@ -10,36 +10,19 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
 from agent_launcher.domain.errors import LauncherError
+from agent_launcher.ui.release_notes import (NOTES, read_markdown, release_notes_available,  # noqa: F401
+                                             release_notes_markdown)
 from agent_launcher.ui.theme import bind_style, label
 from version import VERSION
 
 SOURCE = Path(__file__).with_name("instrucoes.md")
-NOTES = Path(__file__).with_name("novidades.md")
 FENCE = re.compile(r"^```(?P<language>[^\n]*)\n(?P<body>.*?)^```", re.MULTILINE | re.DOTALL)
 SHELL = {"", "powershell", "pwsh", "cmd", "bash", "sh", "shell", "console"}  # blocos que se colam num terminal
-
-
-def read_markdown(source: Path, what: str) -> str:
-    """O texto de `source`; LauncherError nomeando `what` e o arquivo se não puder ser lido."""
-    try:
-        return source.read_text(encoding="utf-8")
-    except OSError as error:
-        raise LauncherError(f"Não foi possível ler {what} ({source}): {error}") from error
-
-
-def release_notes_available() -> bool:
-    """A instalação trouxe a nota da versão? O checkout de desenvolvimento não traz: só o pacote a leva."""
-    return NOTES.is_file()
 
 
 def instructions_markdown() -> str:
     """O texto de uso do pacote (instrucoes.md); LauncherError se não puder ser lido."""
     return read_markdown(SOURCE, "as instruções")
-
-
-def release_notes_markdown() -> str:
-    """A nota da versão instalada (a do RELEASE dela, que o pacote leva); LauncherError se a instalação não a trouxe."""
-    return read_markdown(NOTES, "as novidades da versão")
 
 
 def commands(markdown: str) -> str:

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import threading
 import zlib
@@ -43,11 +44,18 @@ WANTED_PREFIXES = ("app/resources/cua_node/", "app/resources/plugins/openai-bund
 STRIP_PREFIX = "app/resources/"
 RUNTIME_FOLDER = "cua_node"
 REQUIRED = ("bin/node_repl.exe", "bin/node.exe", "bin/node_modules/@oai/sky/bin/windows/codex-computer-use.exe")
-PROXY_VARIABLES = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+# Maiúsculas e minúsculas: o ambiente corporativo costuma definir só uma das formas, e o Codex só repassa ao
+# servidor MCP o que está listado em `env_vars` — listar só as maiúsculas perdia o proxy de quem define `https_proxy`.
+PROXY_VARIABLES = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                   "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+# CA corporativa: sem repassar, o `node_repl` (Node) recusa o certificado da inspeção TLS da empresa mesmo com o
+# proxy certo. `CODEX_CA_CERTIFICATE` é a do próprio Codex; as outras são as que Node/OpenSSL leem.
+CA_VARIABLES = ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"]
 BROWSER_USE_VARIABLE = "BROWSER_USE_BACKEND_API_URL"
-FORWARDED_VARIABLES = [*PROXY_VARIABLES, BROWSER_USE_VARIABLE]
+FORWARDED_VARIABLES = [*PROXY_VARIABLES, *CA_VARIABLES, BROWSER_USE_VARIABLE]
 TRUSTED_SERVICES = {"browser": "@oai/browser-desktop/service", "sky": "@oai/sky/service"}
 STARTUP_TIMEOUT = 30
+TOOL_TIMEOUT = 300  # uma ação de Computer Use (abrir app, esperar tela) passa fácil do padrão curto do Codex
 SANDBOX_HOME_NAME = "codex-home"
 FETCH_DEADLINE = 900.0
 REQUEST_TIMEOUT = 60.0
@@ -127,7 +135,7 @@ def toml_value(value) -> str:
     return json.dumps(value, ensure_ascii=True)
 
 
-def session_options(runtime: Runtime, codex_cli: str, home: Path) -> list[str]:
+def session_options(runtime: Runtime, codex_cli: str, home: Path, cwd: Path | None = None) -> list[str]:
     """Pares `-c` que declaram o `node_repl` como servidor MCP da sessão. O pipe nativo é do aplicativo do
     provedor, que grava `SKY_CUA_NATIVE_PIPE` no `config.toml` do usuário e o Codex mescla essa tabela com a nossa:
     desligá-lo aqui evita o `os error 2` do cliente na sessão do Launcher. As variáveis de proxy e a base da
@@ -139,26 +147,80 @@ def session_options(runtime: Runtime, codex_cli: str, home: Path) -> list[str]:
     tem esse limite: `features.prefer_mxc` o usa onde o computador o tem e cai no legado onde não. O `app-server` que o
     `sky` inicia ali precisa de um `CODEX_HOME` gravável, e só essa pasta ganha escrita; o resto do sandbox fica como
     o perfil da sessão o definiu."""
-    state_home = str(sandbox_home(home))
+    # Caminhos absolutos sempre: o `node_repl` sobe com o cwd do Codex, e um caminho relativo do runtime (pasta de
+    # dados relativa, por exemplo) apontaria para outro lugar ou para lugar nenhum, sem dizer qual.
+    state_home = str(sandbox_home(Path(home).absolute()))
     node_repl = {
-        "command": str(runtime.node_repl),
+        "command": str(runtime.node_repl.absolute()),
         "args": [],
         "startup_timeout_sec": STARTUP_TIMEOUT,
+        "tool_timeout_sec": TOOL_TIMEOUT,
         "env_vars": FORWARDED_VARIABLES,
         "env": {
-            "NODE_REPL_NODE_MODULE_DIRS": str(runtime.node_modules),
-            "NODE_REPL_NODE_PATH": str(runtime.node),
-            "NODE_REPL_TRUSTED_CODE_PATHS": str(runtime.node_modules),
+            "NODE_REPL_NODE_MODULE_DIRS": str(runtime.node_modules.absolute()),
+            "NODE_REPL_NODE_PATH": str(runtime.node.absolute()),
+            "NODE_REPL_TRUSTED_CODE_PATHS": str(runtime.node_modules.absolute()),
             "NODE_REPL_TRUSTED_SERVICES": json.dumps(TRUSTED_SERVICES, separators=(",", ":")),
-            "CODEX_CLI_PATH": codex_cli,
+            "CODEX_CLI_PATH": str(Path(codex_cli).absolute()),
             "CODEX_HOME": state_home,
             "SKY_CUA_NATIVE_PIPE": "0",
         },
     }
+    if cwd is not None:
+        node_repl["cwd"] = str(Path(cwd).absolute())
     options = ["-c", "features.prefer_mxc=true", "-c", f"sandbox_workspace_write.writable_roots={toml_value([state_home])}"]
     for key, value in node_repl.items():
         options += ["-c", f"mcp_servers.node_repl.{key}={toml_value(value)}"]
     return options
+
+
+def plan_problem(runtime: Runtime, codex_cli: str, cwd: Path | None = None, environ=None) -> str:
+    """Validação prévia do plano completo, antes de entregar qualquer `-c` ao Codex: vazio se está tudo no disco;
+    senão nomeia cada caminho ausente (executáveis do runtime, `node_modules`, os serviços confiáveis, o Codex da
+    sessão, a pasta do projeto e o arquivo de CA que o ambiente aponta). Sem isto, arquivo apagado entre o plano e
+    a abertura virava falha genérica do servidor MCP dentro da sessão, sem dizer o que faltava."""
+    environ = os.environ if environ is None else environ
+    missing = []
+    for label, path in (("node_repl", runtime.node_repl), ("node", runtime.node), ("ajudante", runtime.helper)):
+        if not path.is_file():
+            missing.append(f"{label} ausente: {path.absolute()}")
+    if not runtime.node_modules.is_dir():
+        missing.append(f"node_modules ausente: {runtime.node_modules.absolute()}")
+    # Os serviços confiáveis não são conferidos por pasta: quem os resolve é o `node_repl` (o `browser` pode vir
+    # dos plugins, fora do `cua_node`), e recusar por uma pasta presumida desligaria runtime bom.
+    if not Path(codex_cli).is_file():
+        missing.append(f"Codex da sessão ausente: {Path(codex_cli).absolute()}")
+    if cwd is not None and not Path(cwd).is_dir():
+        missing.append(f"pasta do projeto ausente: {Path(cwd).absolute()}")
+    for variable in ("CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"):
+        value = environ.get(variable)
+        if value and not Path(value).is_file():
+            missing.append(f"{variable} aponta para arquivo ausente: {value}")
+    return "; ".join(missing)
+
+
+def _ca_context(environ=None):
+    """Contexto TLS da obtenção do runtime honrando a CA corporativa (`CODEX_CA_CERTIFICATE`, senão
+    `SSL_CERT_FILE`); arquivo apontado e ausente é FetchError nomeando o caminho, nunca queda silenciosa para a
+    CA pública (que a inspeção TLS da empresa recusaria sem dizer por quê). None = padrão do sistema."""
+    environ = os.environ if environ is None else environ
+    for variable in ("CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"):
+        value = environ.get(variable)
+        if value:
+            if not Path(value).is_file():
+                raise FetchError(f"{variable} aponta para arquivo ausente: {value}; corrija a variável ou remova-a.")
+            return ssl.create_default_context(cafile=value)
+    return None
+
+
+def _opener(url: str, environ=None):
+    """Opener da obtenção: proxy do ambiente (maiúsculas e minúsculas, `NO_PROXY` incluído — é o
+    `ProxyHandler` padrão do urllib), CA corporativa e redirecionamento restrito ao canal oficial."""
+    handlers = [restricted_redirects(url, FetchError, hosts=())]
+    context = _ca_context(environ)
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers)
 
 
 class Lifecycle:
@@ -352,16 +414,16 @@ def codex_cli_problem(codex_cli: str) -> str:
 
 
 def evaluate(home: Path, codex_cli: str, desktop=interactive_desktop_problem, app_root: Path | None = None,
-             verify=None) -> Result:
+             verify=None, cwd: Path | None = None) -> Result:
     """Decisão do plano, sem rede, sem executar o ajudante e sem escrever nada além do cache de assinaturas: pronto,
     falta obter o runtime ou desligado com o motivo. A área de trabalho é sondada, não presumida; o ajudante é sondado
     na abertura (`finish`)."""
-    result = _decide(home, codex_cli, desktop, app_root, verify)
+    result = _decide(home, codex_cli, desktop, app_root, verify, cwd)
     result.home = Path(home)
     return result
 
 
-def _decide(home: Path, codex_cli: str, desktop, app_root: Path | None, verify) -> Result:
+def _decide(home: Path, codex_cli: str, desktop, app_root: Path | None, verify, cwd: Path | None = None) -> Result:
     problem = desktop()
     if problem:
         return Result("degraded", reason=problem, action="Abra a sessão numa sessão do Windows com tela.")
@@ -371,7 +433,11 @@ def _decide(home: Path, codex_cli: str, desktop, app_root: Path | None, verify) 
     runtime, rejected = local_runtime(home, app_root, verify)
     if runtime is None:
         return Result("pending", reason="; ".join(rejected))
-    return Result("ready", session_options(runtime, codex_cli, home), runtime)
+    problem = plan_problem(runtime, codex_cli, cwd)
+    if problem:
+        return Result("degraded", runtime=runtime, reason=f"o plano do Computer Use está incompleto: {problem}.",
+                      action="Reinstale o runtime pelo canal oficial (apague a cópia incompleta) e abra a sessão de novo.")
+    return Result("ready", session_options(runtime, codex_cli, home, cwd), runtime)
 
 
 class RangeFile(io.RawIOBase):
@@ -440,7 +506,7 @@ def fetch(home: Path, lifecycle: Lifecycle, url: str = MSIX_URL, verify=None, de
     executáveis e guarda por versão em `<dados>/computer-use/<versão>/`. A pasta só ganha o nome final depois da
     conferência; levanta FetchError com o motivo."""
     host = urllib.parse.urlsplit(url).hostname
-    opener = urllib.request.build_opener(restricted_redirects(url, FetchError, hosts=()))
+    opener = _opener(url)
     lifecycle.event("início", f"obtendo o runtime do canal oficial ({host}), cerca de 78 MB; passados 15 minutos a "
                     "sessão abre sem Computer Use.", state="fetching")
     try:
@@ -535,6 +601,23 @@ def _restore_cursor(lifecycle: Lifecycle, restorer) -> None:
         lifecycle.event("cursor", f"não consegui conferir o cursor do sistema: {error}.", notify_user=False)
 
 
+_SESSION_OPTION_PREFIXES = ("mcp_servers.node_repl.", "features.prefer_mxc=",
+                            "sandbox_workspace_write.writable_roots=")
+
+
+def _without_session_options(command: list[str]) -> list[str]:
+    """Comando sem os pares `-c` que `session_options` injeta; o resto, na ordem, fica."""
+    kept, index = [], 0
+    while index < len(command):
+        if command[index] == "-c" and index + 1 < len(command) and \
+                command[index + 1].startswith(_SESSION_OPTION_PREFIXES):
+            index += 2
+            continue
+        kept.append(command[index])
+        index += 1
+    return kept
+
+
 def finish(plan, lifecycle: Lifecycle | None = None, fetcher=fetch, helper=helper_problem, verify=None,
            cursor_restorer=None) -> None:
     """Abertura da sessão (`Harness.prepare`): conclui o que o plano deixou pendente e registra o resultado. Com o
@@ -553,13 +636,23 @@ def finish(plan, lifecycle: Lifecycle | None = None, fetcher=fetch, helper=helpe
                 result = Result("degraded", reason=f"não consegui obter o runtime: {error}",
                                 action="Verifique a rede (o canal oficial é persistent.oaistatic.com) e abra a sessão de novo.")
             else:
-                result = Result("ready", session_options(runtime, plan.command[0], home), runtime)
+                result = Result("ready", session_options(runtime, plan.command[0], home,
+                                                         getattr(plan, "directory", None)), runtime)
         if result.status == "ready":
             _restore_cursor(lifecycle, cursor_restorer or cursor.restore_if_orphaned)
-            problem = _sandbox_home_problem(home) or helper(result.runtime)
+            # Validação prévia na abertura (o disco pode ter mudado desde o plano): nomeia o caminho ausente e a
+            # sessão abre sem Computer Use, em vez de o servidor MCP falhar genérico dentro dela.
+            incomplete = plan_problem(result.runtime, plan.command[0], getattr(plan, "directory", None))
+            problem = (f"o plano do Computer Use está incompleto: {incomplete}." if incomplete else
+                       _sandbox_home_problem(home) or helper(result.runtime))
             if problem:
-                result = Result("degraded", runtime=result.runtime, reason=problem, action=HELPER_ACTION)
+                action = ("Reinstale o runtime pelo canal oficial (apague a cópia incompleta) e abra a sessão de novo."
+                          if incomplete else HELPER_ACTION)
+                result = Result("degraded", runtime=result.runtime, reason=problem, action=action)
         if result.status == "degraded":
+            # As opções já podem estar no comando (plano pronto, abertura degradou): sem tirar, a sessão abriria
+            # declarando um `node_repl` que o Launcher acabou de recusar — o contrário do aviso dado ao usuário.
+            plan.command = _without_session_options(plan.command)
             lifecycle.event("desligado", result.reason, result.action, state="degraded")
             if result.notice not in plan.warnings:
                 plan.warnings.append(result.notice)

@@ -255,7 +255,7 @@ class Codex(Harness):
         computer_use = None
         if context.computer_use:
             from agent_launcher.harnesses import computer_use as computer_use_local
-            computer_use = computer_use_local.evaluate(context.gateway.store.home, command[0])
+            computer_use = computer_use_local.evaluate(context.gateway.store.home, command[0], cwd=context.directory)
             command += computer_use.options
             if computer_use.status == "degraded":
                 warnings.append(computer_use.notice)

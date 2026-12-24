@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 from agent_launcher import ROOT
@@ -14,7 +15,7 @@ from agent_launcher.domain import profiles, usage
 from agent_launcher.domain.cache import prune_old_versions
 from agent_launcher.domain.conversation_usage import (CONVERSATION_SORTS, conversations_tsv,
                                                       sort_conversations)
-from agent_launcher.domain.catalog import CLAUDE_FAMILIES, ModelInfo, base_model, order_models, token_label
+from agent_launcher.domain.catalog import CLAUDE_FAMILIES, ModelInfo, base_model, models_text, order_models, token_label
 from agent_launcher.domain.errors import LauncherError
 from agent_launcher.domain.files import project_path
 from agent_launcher.domain.gateway import Gateway
@@ -31,12 +32,15 @@ from agent_launcher.session.conversations import record_session
 from agent_launcher.session.plan import quota_notice
 from agent_launcher.session import worktree as worktrees
 from agent_launcher.session.preview import RESUME_SHELLS, plan_command, plan_report, planned, resume_command
-from agent_launcher.ui import completion
+from agent_launcher.ui import completion, release_notes
 from agent_launcher.update import updater
 from version import APP_NAME, VERSION
 
 
 MAX_USAGE_MONTHS = 24
+# Contrato público para orquestradores (Jarvis): comandos JSON estáveis, sem segredo, só ganham chaves opcionais
+# dentro da mesma versão; quebra de forma sobe CONTRACT_VERSION. `launcher.py contract` descreve o contrato.
+CONTRACT_VERSION = 1
 ADD_HERE_HELP = ("Se o projeto não está cadastrado, cadastra a pasta atual (com o nome da pasta) e segue; --project, se vier, "
                  "tem de ser o nome ou o caminho da pasta atual. Recusa raiz de disco, pasta de usuário e pasta do sistema; "
                  "projeto já cadastrado não é regravado")
@@ -619,7 +623,8 @@ def all_projects_command(store: Store, options) -> str:
     if options.grep is None:
         raise LauncherError("--all-projects só vale com --grep TEXTO: varrer as conversas de todos os projetos sem filtro "
                             "listaria tudo; use --grep, ou --project para um projeto só.")
-    for flag, given in (("--project", options.project), ("--add-here", options.add_here), ("--command", options.command)):
+    for flag, given in (("--project", options.project), ("--add-here", options.add_here), ("--command", options.command),
+                        ("--preview", options.preview)):
         if given:
             raise LauncherError(f"--all-projects varre todos os projetos cadastrados; não combina com {flag}.")
     if options.connection or options.model or options.shell:
@@ -650,12 +655,10 @@ def list_conversations(store: Store, project: dict, cli: str | None = None, sear
     return [conversation_json(item, used) for item in found]
 
 
-def conversation_command(store: Store, project: dict, reference: str, cli: str | None = None,
-                         connection: str | None = None, model: str | None = None, shell: str = "cmd",
-                         grep: str | None = None) -> str:
-    """O comando que retoma fora do launcher a conversa `reference` (ID, ou posição de 1 em diante na lista de
-    `conversations`, já filtrada por `cli` e por `grep`), para colar no `shell` (cmd ou powershell): o mesmo plano do
-    `launch --resume --conversation --dry-run`."""
+def chosen_conversation(store: Store, project: dict, reference: str, cli: str | None = None,
+                        grep: str | None = None):
+    """A conversa `reference` (ID, ou posição de 1 em diante na lista de `conversations`, já filtrada por `cli` e por
+    `grep`); LauncherError se não existir."""
     found = filtered_conversations(store, project, cli, grep=grep)
     chosen = next((item for item in found if item.id == reference), None)
     if chosen is None:
@@ -665,12 +668,52 @@ def conversation_command(store: Store, project: dict, reference: str, cli: str |
             raise LauncherError(f"Conversa {reference} não encontrada: a pasta tem {len(found)} conversa(s); {options} "
                                 "(veja 'conversations').")
         chosen = found[position]
+    return chosen
+
+
+def conversation_preview(store: Store, project: dict, reference: str, cli: str | None = None,
+                         grep: str | None = None) -> str:
+    """`launcher conversations --preview`: o fim da conversa `reference` (ver chosen_conversation), o mesmo texto da prévia
+    da janela "Escolher conversa". LauncherError para CLI sem prévia (só Claude Code, Codex e Copilot CLI têm) e para
+    conversa sem transcript legível ou sem mensagens."""
+    from agent_launcher.session.conversation_grep import MARKERS
+    from agent_launcher.session.conversation_tail import preview_text
+    chosen = chosen_conversation(store, project, reference, cli, grep)
+    if chosen.cli not in MARKERS:
+        raise LauncherError(f"A prévia só existe para {', '.join(label_of(name) for name in MARKERS)}; a conversa "
+                            f"{chosen.id} é do {label_of(chosen.cli)}.")
+    preview = preview_text(chosen.cli, chosen.id)
+    if not preview:
+        raise LauncherError(f"A conversa {chosen.id} ({label_of(chosen.cli)}) não tem prévia: o transcript não foi "
+                            "encontrado ou não tem mensagens do usuário nem do assistente.")
+    return preview
+
+
+def conversation_command(store: Store, project: dict, reference: str, cli: str | None = None,
+                         connection: str | None = None, model: str | None = None, shell: str = "cmd",
+                         grep: str | None = None) -> str:
+    """O comando que retoma fora do launcher a conversa `reference` (ver chosen_conversation), para colar no `shell` (cmd
+    ou powershell): o mesmo plano do `launch --resume --conversation --dry-run`."""
+    chosen = chosen_conversation(store, project, reference, cli, grep)
     gateway = Gateway.for_project(store, project, connection)
     model = model or store.last_model(project, gateway.connection, chosen.cli)
     if not model:
         raise LauncherError("Informe --model com um ID completo, ou escolha um modelo pela interface primeiro.")
     return resume_command(store.home, gateway, project["path"], chosen.cli, model, gateway.catalog(offline=True),
                           chosen.id, shell)
+
+
+def release_notes_command() -> int:
+    """`launcher novidades`: imprime a nota "O que mudou" da versão instalada, a mesma da janela de instruções, sem marcar
+    a versão como vista (isso é só da janela). LauncherError se a instalação não trouxe a nota ou se ela está vazia."""
+    if not release_notes.release_notes_available():
+        raise LauncherError(f"Esta instalação não traz a nota \"O que mudou\" ({release_notes.NOTES.name}): só o pacote "
+                            "instalado a leva; um checkout de desenvolvimento não tem novidades a mostrar.")
+    notes = release_notes.release_notes_markdown().strip()
+    if not notes:
+        raise LauncherError(f"A nota \"O que mudou\" ({release_notes.NOTES}) está vazia.")
+    print(notes)
+    return 0
 
 
 def sessions_command(store: Store, options) -> int:
@@ -815,6 +858,13 @@ def doctor_data(store: Store, reference: str | None = None) -> dict:
         checks.append(check(harness.ID, "ok", f"{harness.ID}: {found}"))
     for error in registry.errors():
         checks.append(check("adaptador", "aviso", f"adaptador do usuário não carregado: {error}"))
+    for error in store.connectors()[1]:
+        checks.append(check("conector", "aviso", f"conector do usuário não carregado: {error}"))
+    from agent_launcher.platform import secret_store
+    if not secret_store.available():
+        checks.append(check("cofre", "aviso", "Cofre de chaves sem cifragem neste sistema: as chaves ficam em arquivo "
+                                              "com permissão 0600 (só o dono lê); cópia que não preserve a permissão "
+                                              "as expõe."))
     if not installed:
         checks.append(check("ferramentas", "aviso", "Nenhuma ferramenta instalada ainda: normal numa instalação nova. "
                                                     "Cada uma se instala pelo cartão dela na interface.", "[--]"))
@@ -836,6 +886,13 @@ def doctor_data(store: Store, reference: str | None = None) -> dict:
                 large = sum(record.one_million for record in records) if catalog.verified else 0
                 checks.append(check(f"{name}: {cli}", "ok", f"{label_of(cli)}: {len(records)} modelos; "
                                                             f"{large} com entrada >= 1M informada", "", 7))
+            if "antigravity" in gateway.clis:
+                from agent_launcher.domain.compatibility import is_gemini
+                gemini = [record.id for record in catalog.for_cli("antigravity") if is_gemini(record)]
+                checks.append(check(f"{name}: antigravity", "ok",
+                                    "Antigravity sempre pelo endpoint local (32 modelos + assinatura Gemini); "
+                                    f"{len(gemini)} modelo(s) Gemini do gateway/tenant utilizável(is)"
+                                    + (f": {', '.join(gemini[:4])}" if gemini else ""), "", 7))
             if not catalog.verified:
                 checks.append(check(f"{name}: catálogo", "aviso", catalog.status, indent=7))
             mark = connection.get("status") or {}
@@ -855,6 +912,12 @@ def doctor_data(store: Store, reference: str | None = None) -> dict:
                 + (f" • AVISO: {stale} (abrir o destino pelo launcher regrava)" if stale else "")), "[OK]"))
     return {"version": VERSION, "data_dir": str(store.home), "ok": all(item["state"] != "erro" for item in checks),
             "checks": checks}
+
+
+def unknown_connector(name: str, load_errors: list[str]) -> LauncherError:
+    """O erro de conector desconhecido; com `load_errors` (falhas de carga dos conectores do usuário), ele traz o motivo."""
+    reason = f" Conector(es) do usuário não carregado(s): {'; '.join(load_errors)}." if load_errors else ""
+    return LauncherError(f"Conector desconhecido: {name}. Veja 'connectors'.{reason}")
 
 
 def doctor(store: Store, reference: str | None = None, as_json: bool = False) -> int:
@@ -923,10 +986,14 @@ def model_test_command(store: Store, options) -> int:
 def models_command(store: Store, options) -> int:
     """`launcher models`: os modelos da conexão que o destino aceita, filtrados por trecho do ID, família, fonte e
     capacidade. Em texto, uma linha por modelo; com --json, os itens do `/v1/models` do endpoint local, que decidem a
-    capacidade (`capabilities_wanted`, `with_capabilities`). `models test MODELO` testa o modelo (ver
-    `model_test_command`).
+    capacidade (`capabilities_wanted`, `with_capabilities`); com --tsv, a tabela que "Copiar lista" da janela copia
+    (`models_text`). `models test MODELO` testa o modelo (ver `model_test_command`).
     LauncherError para opção inválida."""
     from agent_launcher.endpoint.server import capabilities_wanted
+    if options.tsv and (options.words or options.yes):
+        raise LauncherError("--tsv lista os modelos; não combina com 'models test'.")
+    if options.tsv and options.json:
+        raise LauncherError("Use --json ou --tsv, não os dois.")
     if options.words or options.yes:
         return model_test_command(store, options)
     gateway = Gateway.for_project(store, reference=options.connection)
@@ -942,11 +1009,12 @@ def models_command(store: Store, options) -> int:
     if options.sort:
         listed = order_models(listed, options.sort)
     entries = {record.id: entry for record, entry in pairs}
-    if options.json:
+    if options.json or options.tsv:
         print(catalog.status, file=sys.stderr)
         if catalog.news():
             print(catalog.news(), file=sys.stderr)
-        print(json.dumps([entries[record.id] for record in listed], ensure_ascii=False, indent=2))
+        print(models_text(listed, catalog) if options.tsv else
+              json.dumps([entries[record.id] for record in listed], ensure_ascii=False, indent=2))
         if catalog.news():
             gateway.mark_news_seen(catalog)
         return 0
@@ -1244,10 +1312,11 @@ def status_report(store: Store, month: str | None = None, now: float | None = No
     report = usage.usage_report(store.home, month)
     status = usage.limit_status(report, store.monthly_limit())
     return {
+        "contract_version": CONTRACT_VERSION,
         "version": VERSION,
         "clis": tools,
         "connections": [{"id": connection["id"], "name": connection["name"], "connector": connection["connector"],
-                         "base_url": connection["options"].get("base_url", ""),
+                         "base_url": without_credentials(connection["options"].get("base_url", "")),
                          "default": connection["id"] == store.data["default_connection"],
                          "quota_exhausted": (connection.get("status") or {}).get("state") == "quota_exhausted"}
                         for connection in store.connections],
@@ -1256,6 +1325,43 @@ def status_report(store: Store, month: str | None = None, now: float | None = No
         "projects": json.loads(projects_json(store)),
         "usage": {**{key: report[key] for key in ("month", "currency", "destinations", "total")},
                   **({"limit": status} if status else {})},
+    }
+
+
+def without_credentials(url: str) -> str:
+    """A URL sem `usuario:senha@`: o retrato do contrato nunca devolve credencial."""
+    parts = urllib.parse.urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return urllib.parse.urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+
+
+def contract_report() -> dict:
+    """O contrato público (`launcher.py contract`): o que um orquestrador pode chamar sem importar API privada
+    (`python -c from core import ...`). Cada comando sai em JSON no stdout, sem chave nem segredo; dentro da mesma
+    `contract_version` as formas só ganham chaves opcionais, e quebra de forma sobe a versão."""
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "launcher_version": VERSION,
+        "guarantees": [
+            "stdout é só JSON nos comandos listados; avisos vão para stderr",
+            "nenhum comando do contrato devolve chave, token ou segredo",
+            "dentro da mesma contract_version, objetos só ganham chaves opcionais; remoção ou mudança de tipo "
+            "sobe contract_version",
+            "--profile ID_OU_NOME vale antes do comando para escolher o perfil",
+        ],
+        "commands": {
+            "profiles": {"argv": ["profiles", "list"], "output": "lista de perfis {id, name, active}"},
+            "projects": {"argv": ["projects", "list"], "output": "lista de projetos cadastrados {id, name, path}"},
+            "models": {"argv": ["models", "--connection", "NOME", "--json"],
+                       "output": "modelos do host da conexão"},
+            "status": {"argv": ["status"], "output": "{contract_version, version, clis, connections, endpoints, "
+                                                      "sessions, projects, usage}"},
+            "conversations": {"argv": ["conversations", "--project", "NOME"],
+                              "output": "conversas do projeto, mais recente primeiro"},
+            "sessions": {"argv": ["sessions"], "output": "sessões das últimas horas"},
+            "doctor": {"argv": ["doctor", "--json"], "output": "CLIs e conexões, somente leitura"},
+        },
     }
 
 
@@ -1426,6 +1532,9 @@ def parser() -> argparse.ArgumentParser:
                              "não informou vai para o fim. Sem a opção, a ordem do catálogo (ID)")
     models.add_argument("--json", action="store_true",
                         help="Os modelos em JSON, os mesmos itens do /v1/models do endpoint local")
+    models.add_argument("--tsv", action="store_true",
+                        help="Em vez da lista, a tabela separada por tabulação que 'Copiar lista' da janela de modelos "
+                             "copia (traço no que o conector não informou); o status do catálogo vai para o stderr")
     models.add_argument("words", nargs="*", metavar="test MODELO",
                         help="'test MODELO': testa o modelo com uma chamada real de 1 token; mostra o custo em tokens "
                              "antes e só chama com --yes ou com a confirmação no console")
@@ -1596,6 +1705,8 @@ def parser() -> argparse.ArgumentParser:
                             "janela da conversa dela (context_tokens, cost_usd, window_warning; null com o motivo em "
                             "usage_reason quando não se sabe). Lê o transcript, com cache e teto de 10 s; sem a opção o "
                             "status não lê nenhum")
+    commands.add_parser("contract", help="Contrato público versionado para orquestradores (JSON): comandos estáveis "
+                                          "de perfis, projetos, modelos, sessões e status, sem segredos")
     update = commands.add_parser("update", help="Atualizar agora pela última versão publicada no registry")
     update.add_argument("--check", action="store_true", help="só mostra se há versão nova, sem instalar")
     talks = commands.add_parser("conversations", help="Conversas dos CLIs de terminal na pasta do projeto (JSON, mais "
@@ -1627,10 +1738,16 @@ def parser() -> argparse.ArgumentParser:
                        help="Em vez da lista, imprimir o comando que retoma esta conversa fora do launcher, com a "
                             "pasta, o ambiente e o modelo da conexão; a chave nunca vai no texto. Posição: 1 é a mais "
                             "recente (depois do filtro --cli)")
+    talks.add_argument("--preview", metavar="ID_OU_POSIÇÃO",
+                       help="Em vez da lista, imprimir a prévia do fim desta conversa (as últimas mensagens do usuário e "
+                            "do assistente, como na janela de conversas); só Claude Code, Codex e Copilot CLI. Posição: "
+                            "1 é a mais recente (depois do filtro --cli)")
     talks.add_argument("--shell", choices=RESUME_SHELLS,
                        help="Com --command: o shell em que o texto será colado (padrão: cmd)")
     talks.add_argument("--connection", help="Com --command: nome ou ID; omitido usa a última do projeto ou a padrão")
     talks.add_argument("--model", help="Com --command: ID completo; omitido usa o último modelo desse CLI/projeto/conexão")
+    commands.add_parser("novidades", help="Mostrar a nota \"O que mudou\" da versão instalada (a mesma da janela de "
+                                          "instruções; só o pacote instalado a traz)")
     complete = commands.add_parser("completion", help="Completar com Tab: 'powershell' imprime o script para o perfil; "
                                    "'projects' e 'connections' listam os nomes, um por linha")
     complete.add_argument("kind", choices=("powershell", "projects", "connections"))
@@ -1738,6 +1855,9 @@ def main(arguments: list[str] | None = None) -> int:
     prune_old_versions()
     cleanup_status = 0  # 1 quando a remoção de conexão funcionou mas um passo da limpeza falhou
     try:
+        if options.action == "contract":
+            print(json.dumps(contract_report(), ensure_ascii=False, indent=2))
+            return 0
         if options.action == "profiles":
             return profiles_command(options)
         store = Store(profiles.home_of(profiles.find(options.profile)["id"])) if options.profile else Store()
@@ -1776,9 +1896,9 @@ def main(arguments: list[str] | None = None) -> int:
             elif options.endpoint_sessions or options.connection:
                 endpoint_sessions_command(store, options)
             elif action == "add":
-                modules, _errors = store.connectors()
+                modules, load_errors = store.connectors()
                 if options.connector not in modules:
-                    raise LauncherError(f"Conector desconhecido: {options.connector}. Veja 'connectors'.")
+                    raise unknown_connector(options.connector, load_errors)
                 values = parse_values(modules[options.connector], options.set, options.secret_env)
                 existing = next((c["id"] for c in store.connections if c["name"].casefold() == options.name.casefold()), None)
                 connection = store.save_connection(options.name, options.connector, values, existing)
@@ -1788,9 +1908,9 @@ def main(arguments: list[str] | None = None) -> int:
                     print(f"AVISO: cota esgotada, a conexão não está funcionando agora. {status.get('message', '')}")
             elif action == "duplicate":
                 source = store.find_connection(options.reference)
-                modules, _errors = store.connectors()
+                modules, load_errors = store.connectors()
                 if source["connector"] not in modules:
-                    raise LauncherError(f"Conector desconhecido: {source['connector']}. Veja 'connectors'.")
+                    raise unknown_connector(source["connector"], load_errors)
                 values = {**source.get("options", {}), **parse_values(modules[source["connector"]], [], options.secret_env, prompt=False)}
                 connection = store.save_connection(options.name, source["connector"], values)
                 print(f"Conexão criada a partir de {source['name']}: {connection['name']}")
@@ -1989,6 +2109,8 @@ def main(arguments: list[str] | None = None) -> int:
             return sessions_command(store, options)
         elif options.action == "session":
             return open_session.command(store, options)
+        elif options.action == "novidades":
+            return release_notes_command()
         elif options.action == "completion":
             if options.kind == "powershell":
                 print(completion.powershell_script(parser()), end="")
@@ -2002,7 +2124,15 @@ def main(arguments: list[str] | None = None) -> int:
                 print(all_projects_command(store, options))
                 return cleanup_status
             project, added = resolve_project(store, options)
-            if options.command:
+            if options.preview:
+                for flag, given in (("--command", options.command), ("--tsv", options.tsv), ("--sort", options.sort),
+                                    ("--search", options.search)):
+                    if given:
+                        raise LauncherError(f"--preview imprime a prévia de uma conversa só; não combina com {flag}.")
+                if options.connection or options.model or options.shell:
+                    raise LauncherError("--connection, --model e --shell só valem com --command.")
+                output = conversation_preview(store, project, options.preview, options.cli, options.grep)
+            elif options.command:
                 if options.tsv:
                     raise LauncherError("--tsv lista as conversas; não combina com --command, que imprime um comando só.")
                 if options.sort:

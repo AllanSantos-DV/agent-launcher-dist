@@ -90,6 +90,7 @@ class Antigravity(Harness):
     EXECUTABLE = "agy"
     RESUME_BY_ID = True
     ENDPOINT_SESSIONS = True
+    ENDPOINT_REQUIRED = True  # sem endpoint: >32 modelos some e Gemini perde a assinatura; nunca alternar em silêncio
     SCRUB = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"})
     SCRUB_PREFIXES = ("AGY_LLM_GATEWAY_",)
     MISSING_HINT = f"baixe {INSTALL_URL} e rode: powershell -ExecutionPolicy Bypass -File install.ps1 --skip-path"
@@ -120,7 +121,13 @@ class Antigravity(Harness):
         return ""
 
     def describe_model(self, record: ModelInfo, catalog: Catalog) -> tuple[str, str]:
-        return "", "Modelo da conexão do Launcher por Chat Completions, no agente do Google (sem login de conta)."
+        from agent_launcher.domain.catalog import token_label
+        from agent_launcher.domain.compatibility import verdict
+        found, reason = verdict(record, catalog, self)
+        budget = token_label(record.max_input_tokens).replace(".", ",")
+        note = ("Modelo da conexão do Launcher por Chat Completions, no agente do Google (sem login de conta)."
+                if found == "compativel" else f"{found}: {reason}")
+        return f"Entrada declarada: {budget} tokens", note
 
     def command_for(self, path: Path, repair: bool = True) -> list[str]:
         if path.suffix.lower() != ".exe":
@@ -129,6 +136,10 @@ class Antigravity(Harness):
 
     def plan(self, context) -> LaunchPlan:
         gateway = context.gateway
+        if not context.endpoint:
+            raise LauncherError("O Antigravity só abre pelo endpoint local do Launcher (gateway de LLM do agy com o "
+                                "cabeçalho dos 32 modelos e a assinatura de pensamento do Gemini); direto ao host o "
+                                "modelo pode sumir da lista e a IDE alterna para outro sem avisar.")
         if context.endpoint:
             from agent_launcher.endpoint.registry import PLACEHOLDER_KEY
             origin, key = context.endpoint.url, PLACEHOLDER_KEY

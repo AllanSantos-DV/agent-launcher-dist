@@ -179,13 +179,15 @@ def restore_signatures(protocol: str, body: bytes, store: SignatureStore) -> byt
     for message in messages:
         calls = message.get("tool_calls") if isinstance(message, dict) and message.get("role") == "assistant" else None
         for call in calls if isinstance(calls, list) else []:
-            if not isinstance(call, dict) or "extra_content" in call or not isinstance(call.get("id"), str):
-                continue
+            if not isinstance(call, dict) or signature_of(call) or not isinstance(call.get("id"), str):
+                continue  # extra_content vazio/sem assinatura (Copilot) também recebe a assinatura
             signature = store.get(model[:200], call["id"])
             if signature is None and gemini and "__thought__" not in call["id"]:
                 signature = SKIP_SIGNATURE
             if signature is not None:
-                call["extra_content"] = {"google": {"thought_signature": signature}}
+                extra = call.get("extra_content") if isinstance(call.get("extra_content"), dict) else {}
+                google = extra.get("google") if isinstance(extra.get("google"), dict) else {}
+                call["extra_content"] = {**extra, "google": {**google, "thought_signature": signature}}
                 changed = True
     if not changed:
         return body

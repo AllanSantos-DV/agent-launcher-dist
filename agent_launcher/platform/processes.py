@@ -55,8 +55,9 @@ def running() -> list[tuple[int, str]]:
     return found
 
 
-def descendants(root: int) -> list[int]:
-    """PIDs de todos os descendentes de `root` neste instante (filhos, netos…), pela tabela pai→filho do sistema."""
+def _table() -> list[tuple[int, int]]:
+    """(pid, pid do pai) de todos os processos neste instante. O pai é o número que ele tinha quando o filho nasceu: o
+    sistema não o refaz se o pai morre e o número é dado a outro processo."""
     if os.name != "nt":
         return []
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -64,20 +65,60 @@ def descendants(root: int) -> list[int]:
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot in (None, INVALID_HANDLE):
         return []
-    children: dict[int, list[int]] = {}
+    rows = []
     try:
         entry = _Entry()
         entry.dwSize = ctypes.sizeof(_Entry)
         more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            children.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+            rows.append((entry.th32ProcessID, entry.th32ParentProcessID))
             more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
+    return rows
+
+
+def created_at(handle) -> float | None:
+    """Instante (epoch) em que o processo foi criado; None se o Windows não informa."""
+    created, ignored = wintypes.FILETIME(), wintypes.FILETIME()
+    if not ctypes.windll.kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(ignored),
+                                                  ctypes.byref(ignored), ctypes.byref(ignored)):
+        return None
+    return ((created.dwHighDateTime << 32) | created.dwLowDateTime) / 1e7 - 11644473600
+
+
+def _started(pid: int) -> float | None:
+    """Instante de criação do processo `pid` (None se morreu ou não pode ser inspecionado)."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        return created_at(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _predates(pid: int, parent: int) -> bool:
+    """O processo não é filho de verdade do pai registrado: nasceu antes dele (o pai morreu e o número foi dado a outro
+    processo) ou o instante de criação de algum dos dois não pôde ser lido. Na dúvida fica de fora, porque o Job Object e
+    o encerramento da árvore matam o que entra aqui."""
+    born, parent_born = _started(pid), _started(parent)
+    return born is None or parent_born is None or born < parent_born
+
+
+def descendants(root: int) -> list[int]:
+    """PIDs de todos os descendentes de `root` neste instante (filhos, netos…), pela tabela pai→filho do sistema. Quem
+    nasceu antes do pai registrado não é filho dele."""
+    children: dict[int, list[int]] = {}
+    for pid, parent in _table():
+        children.setdefault(parent, []).append(pid)
     found, pending = [], [root]
     while pending:
-        for pid in children.get(pending.pop(), []):
-            if pid != root and pid not in found:
+        parent = pending.pop()
+        for pid in children.get(parent, []):
+            if pid != root and pid not in found and not _predates(pid, parent):
                 found.append(pid)
                 pending.append(pid)
     return found

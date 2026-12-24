@@ -25,7 +25,8 @@ from agent_launcher.domain import cache, model_probe, profiles, usage
 from agent_launcher.domain.usage import USAGE_HEADER, usage_rows, usage_text
 from agent_launcher.domain.conversation_usage import (
     CONVERSATIONS_HEADER, conversation_row, conversations_text, resume_window_warning, window_warning)
-from agent_launcher.domain.catalog import base_model, media_states, order_models, price_label, token_label
+from agent_launcher.domain.catalog import (MEDIA_COLUMNS, base_model, models_text, order_models, provider_name,
+                                          token_label)
 from agent_launcher.domain.errors import LauncherBusy, LauncherError
 from agent_launcher.domain.files import append_capped, atomic_text, project_path
 from agent_launcher.domain.gateway import Gateway
@@ -106,11 +107,6 @@ def model_name(identifier: str) -> str:
     return tail
 
 
-def provider_name(provider: str) -> str:
-    return {"bedrock.anthropic": "Bedrock", "vertex_ai.anthropic": "Vertex"}.get(provider, provider or "Direto")
-
-
-MEDIA_COLUMNS = (("vision", "Visão", "vision"), ("audio_input", "Áudio", "audio"), ("video_input", "Vídeo", "video"))
 UNKNOWN_MEDIA = "o conector não informou"
 SOURCE_COLUMN_WIDTH = 136
 ALL_SOURCES = "Todas as fontes"
@@ -933,6 +929,9 @@ class ConversationsDialog(placement.GrowingDialog):
             run_task(task, lambda result, text="": task is self.preview_task and self.show_preview(identifier, result))
 
     def show_preview(self, identifier: str, result) -> None:
+        """Mostra a prévia lida; a resposta que chega depois de a janela ser destruída é descartada."""
+        if not isValid(self.preview):
+            return
         if isinstance(result, Exception):
             self.preview.setPlainText(f"Não foi possível ler a prévia: {result}")
             return
@@ -1474,20 +1473,6 @@ MODEL_ORDERS = (("Ordenar: Nome", "name"), ("Ordenar: Contexto", "context"), ("O
 MODEL_ORDER_TIPS = {"name": "Família e versão mais nova primeiro",
                     "context": "Maior contexto de entrada primeiro; o que o conector não informou vai para o fim",
                     "price": "Menor preço de entrada primeiro; o que o conector não informou vai para o fim"}
-
-
-def models_text(records: list, catalog) -> str:
-    """A lista de modelos separada por tabulação: colada numa planilha, cada valor cai na sua coluna. A coluna Fonte só
-    entra quando o conector do catálogo declara fontes."""
-    with_source = catalog.segregates_sources
-    lines = ["\t".join(["Modelo", "Provider", *(["Fonte"] if with_source else []), "Entrada", "Saída",
-                        "Preço (US$ por 1M, entrada/saída)", *(title for _, title, _ in MEDIA_COLUMNS)])]
-    for record in records:
-        states = ["—" if state is None else "sim" if state else "não" for _title, state in media_states(record)]
-        output = "—" if record.max_output_tokens is None else token_label(record.max_output_tokens)
-        lines.append("\t".join([record.id, provider_name(record.provider), *([record.source or ""] if with_source else []),
-                                 token_label(record.max_input_tokens), output, price_label(record) or "—", *states]))
-    return "\n".join(lines)
 
 
 class UsageTable(RowsTable):

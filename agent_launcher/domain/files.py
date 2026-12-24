@@ -188,8 +188,11 @@ def _byte_lock_functions():
         return (lambda descriptor: msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1),
                 lambda descriptor: msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1))
     import fcntl
-    return (lambda descriptor: fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1),
-            lambda descriptor: fcntl.lockf(descriptor, fcntl.LOCK_UN, 1))
+    # `flock`, não `lockf`: trava POSIX (lockf) é por processo e duas threads do mesmo processo entram juntas
+    # (duas sessões obtendo o runtime ao mesmo tempo extraíam na mesma pasta); flock é por descrição aberta e
+    # exclui thread e processo igual ao msvcrt.
+    return (lambda descriptor: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB),
+            lambda descriptor: fcntl.flock(descriptor, fcntl.LOCK_UN))
 
 
 def append_capped(path: Path, line: str, max_bytes: int) -> None:
